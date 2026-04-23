@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import Sidebar from './components/Sidebar'
 import ChatWindow from './components/ChatWindow'
 import InputBar from './components/InputBar'
-import { getPapers, analyzeSimple, exportReport } from './api'
+import { getPapers, analyzeStream, exportReport } from './api'
 
 export default function App() {
   const [papers, setPapers] = useState([])
@@ -17,11 +17,14 @@ export default function App() {
   const [compareHistory, setCompareHistory] = useState([])
 
   const [loading, setLoading] = useState(false)
+  const abortRef = useRef(null)
 
   const isCompare = activeTab === 'compare'
   const messages = isCompare ? compareMessages : singleMessages
   const history = isCompare ? compareHistory : singleHistory
   const turnCount = Math.floor(history.length / 2)
+  const setMessages = isCompare ? setCompareMessages : setSingleMessages
+  const setHistory = isCompare ? setCompareHistory : setSingleHistory
 
   useEffect(() => {
     getPapers().then(setPapers).catch(console.error)
@@ -40,65 +43,104 @@ export default function App() {
     }
 
     const userMsg = { role: 'user', content: query }
-    const placeholderMsg = {
-      role: 'assistant',
-      content: '🔍 分析中...',
-      isNew: false
-    }
 
-    const setMessages = mode === 'single' ? setSingleMessages : setCompareMessages
-    setMessages(prev => [...prev, userMsg, placeholderMsg])
+    // 先显示用户消息和等待状态
+    setMessages(prev => [...prev, userMsg, {
+      role: 'assistant',
+      content: '🔍 正在启动分析...',
+      isStreaming: true,
+      isNew: false
+    }])
     setLoading(true)
 
-    try {
-      const result = await analyzeSimple({
-        query,
-        mode,
-        selected_papers: mode === 'single' ? [selectedSingle] : selectedMulti,
-        conversation_history: history
-      })
-
-      const analysis = result.analysis || '分析失败，请重试'
-      const score = result.critic_score
-      const retries = result.retry_count || 0
-
-      let footer = score ? `\n\n---\n*Critic评分：${score}/10*` : ''
-      if (retries > 0) footer += ` · 自我反思 ${retries} 次`
-
-      const assistantMsg = {
-        role: 'assistant',
-        content: analysis + footer,
-        isNew: true
-      }
-
-      setMessages(prev => [...prev.slice(0, -1), assistantMsg])
-
-      const setHistory = mode === 'single' ? setSingleHistory : setCompareHistory
-      setHistory(prev => [
-        ...prev,
-        { role: 'user', content: query },
-        { role: 'assistant', content: analysis.slice(0, 600) }
-      ])
-    } catch (err) {
-      const setMsg = mode === 'single' ? setSingleMessages : setCompareMessages
-      setMsg(prev => [...prev.slice(0, -1), {
-        role: 'assistant',
-        content: `❌ 出错：${err.message}`,
-        isNew: false
-      }])
+    const payload = {
+      query,
+      mode,
+      selected_papers: mode === 'single' ? [selectedSingle] : selectedMulti,
+      conversation_history: history
     }
 
-    setLoading(false)
+    // 启动流式请求
+    const abort = analyzeStream(
+      payload,
+
+      // onProgress：每个Agent步骤更新提示
+      (progressMsg) => {
+        setMessages(prev => {
+          const updated = [...prev]
+          const lastIdx = updated.length - 1
+          if (updated[lastIdx]?.isStreaming) {
+            updated[lastIdx] = {
+              ...updated[lastIdx],
+              content: progressMsg
+            }
+          }
+          return updated
+        })
+      },
+
+      // onDone：分析完成，显示最终结果
+      (result) => {
+        const analysis = result.analysis || '分析失败，请重试'
+        const score = result.critic_score
+        const retries = result.retry_count || 0
+
+        let footer = score ? `\n\n---\n*📊 Critic评分：${score}/10*` : ''
+        if (retries > 0) footer += `　·　*🔄 自我反思 ${retries} 次*`
+
+        setMessages(prev => {
+          const updated = [...prev]
+          const lastIdx = updated.length - 1
+          if (updated[lastIdx]?.isStreaming) {
+            updated[lastIdx] = {
+              role: 'assistant',
+              content: analysis + footer,
+              isStreaming: false,
+              isNew: true
+            }
+          }
+          return updated
+        })
+
+        setHistory(prev => [
+          ...prev,
+          { role: 'user', content: query },
+          { role: 'assistant', content: analysis.slice(0, 600) }
+        ])
+
+        setLoading(false)
+      },
+
+      // onError：出错处理
+      (errMsg) => {
+        setMessages(prev => {
+          const updated = [...prev]
+          const lastIdx = updated.length - 1
+          if (updated[lastIdx]?.isStreaming) {
+            updated[lastIdx] = {
+              role: 'assistant',
+              content: `❌ 出错：${errMsg}`,
+              isStreaming: false,
+              isNew: false
+            }
+          }
+          return updated
+        })
+        setLoading(false)
+      }
+    )
+
+    abortRef.current = abort
   }
 
   function handleClear() {
-    if (activeTab === 'single') {
-      setSingleMessages([])
-      setSingleHistory([])
-    } else {
-      setCompareMessages([])
-      setCompareHistory([])
+    if (abortRef.current) {
+      abortRef.current()
+      abortRef.current = null
     }
+    setMessages([])
+    setHistory([])
+    setLoading(false)
   }
 
   async function handleExport() {
@@ -130,7 +172,7 @@ export default function App() {
 
       <div className="flex-1 flex flex-col overflow-hidden">
 
-        {/* 顶部Tab栏 */}
+        {/* Tab栏 */}
         <div className="bg-white border-b border-gray-100 px-6 flex items-center justify-between">
           <div className="flex gap-1">
             {[
@@ -143,7 +185,7 @@ export default function App() {
                 className={`px-4 py-4 text-sm font-medium border-b-2 transition-all ${
                   activeTab === tab.key
                     ? 'border-indigo-600 text-indigo-600'
-                    : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-200'
+                    : 'border-transparent text-gray-500 hover:text-gray-700'
                 }`}
               >
                 {tab.label}
@@ -155,7 +197,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             {currentPaperInfo ? (
               <div className="flex items-center gap-2 bg-indigo-50 text-indigo-600 text-xs px-3 py-1.5 rounded-full max-w-md">
-                <span className="w-1.5 h-1.5 bg-indigo-500 rounded-full flex-shrink-0 animate-pulse"/>
+                <span className="w-1.5 h-1.5 bg-indigo-500 rounded-full flex-shrink-0 animate-pulse" />
                 <span className="truncate">{currentPaperInfo}</span>
               </div>
             ) : (
@@ -171,14 +213,8 @@ export default function App() {
           </div>
         </div>
 
-        {/* 聊天区域 */}
-        <ChatWindow
-          messages={messages}
-          loading={loading}
-          turnCount={turnCount}
-        />
+        <ChatWindow messages={messages} loading={loading} turnCount={turnCount} />
 
-        {/* 输入区域 */}
         <InputBar
           mode={activeTab}
           onSend={handleSend}

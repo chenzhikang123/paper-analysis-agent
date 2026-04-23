@@ -3,7 +3,6 @@ import json
 import asyncio
 import datetime
 from pathlib import Path
-from typing import Optional
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +13,7 @@ os.chdir(Path(__file__).parent)
 
 from ingest import ingest_pdf, list_ingested_sources
 from tools import get_all_sources, get_source_stats
-from graph import run_analysis
+from graph import run_analysis, run_analysis_stream
 from config import UPLOAD_DIR, OUTPUT_DIR
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -62,7 +61,6 @@ def get_papers():
 
 @app.get("/api/papers/stats")
 def get_papers_stats():
-    """获取所有论文详细统计（文字块+图表块）"""
     try:
         sources = get_all_sources()
         stats = [get_source_stats(s) for s in sources]
@@ -76,7 +74,6 @@ async def upload_paper(
     file: UploadFile = File(...),
     extract_images: bool = True
 ):
-    """上传PDF入库，extract_images=True开启VLM图表解析"""
     if not file.filename.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="只支持PDF文件")
 
@@ -92,7 +89,7 @@ async def upload_paper(
         return {
             "success": True,
             "filename": file.filename,
-            "message": f"入库成功：{file.filename}（{'含图表解析' if extract_images else '仅文字'}）",
+            "message": f"入库成功：{file.filename}",
             "papers": papers
         }
     except Exception as e:
@@ -100,8 +97,13 @@ async def upload_paper(
 
 
 @app.post("/api/analyze")
-async def analyze(request: AnalyzeRequest):
-    """SSE流式分析"""
+async def analyze_stream(request: AnalyzeRequest):
+    """
+    SSE流式分析接口
+    前端通过EventSource或fetch+ReadableStream接收
+    每个Agent节点执行完毕推送一次进度
+    最后推送done事件包含完整分析结果
+    """
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
     if not request.selected_papers:
@@ -109,57 +111,93 @@ async def analyze(request: AnalyzeRequest):
     if request.mode == "compare" and len(request.selected_papers) < 2:
         raise HTTPException(status_code=400, detail="对比模式需要至少2篇论文")
 
-    async def event_stream():
+    async def event_generator():
         try:
+            # 推送开始信号
             yield _sse("start", {
                 "message": f"开始{'对比分析' if request.mode == 'compare' else '分析'}...",
-                "mode": request.mode,
-                "papers": request.selected_papers
+                "papers": request.selected_papers,
+                "mode": request.mode
             })
 
-            yield _sse("progress", {
-                "step": "supervisor",
-                "message": "Supervisor：分析问题，拆解任务..."
-            })
-            await asyncio.sleep(0)
-
+            # 在线程池里运行同步的Agent流式生成器
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                lambda: run_analysis(
-                    query=request.query,
-                    mode=request.mode,
-                    selected_papers=request.selected_papers,
-                    conversation_history=request.conversation_history
-                )
-            )
+            queue = asyncio.Queue()
 
-            analysis = result.get("analysis", "分析失败")
-            score = result.get("critic_score")
-            retries = result.get("retry_count", 0)
+            def run_stream():
+                """在子线程里运行Agent，把每步结果放入队列"""
+                try:
+                    for chunk in run_analysis_stream(
+                        query=request.query,
+                        mode=request.mode,
+                        selected_papers=request.selected_papers,
+                        conversation_history=request.conversation_history
+                    ):
+                        asyncio.run_coroutine_threadsafe(
+                            queue.put(chunk),
+                            loop
+                        )
+                except Exception as e:
+                    asyncio.run_coroutine_threadsafe(
+                        queue.put({"step": "error", "message": str(e), "data": {}}),
+                        loop
+                    )
+                finally:
+                    asyncio.run_coroutine_threadsafe(
+                        queue.put(None),  # 结束信号
+                        loop
+                    )
 
-            yield _sse("done", {
-                "analysis": analysis,
-                "critic_score": round(score, 1) if score else None,
-                "retry_count": retries
-            })
+            # 在线程池启动Agent
+            import concurrent.futures
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            loop.run_in_executor(executor, run_stream)
+
+            # 从队列里取结果推送给前端
+            while True:
+                chunk = await queue.get()
+
+                if chunk is None:
+                    break
+
+                step = chunk.get("step", "")
+                message = chunk.get("message", "")
+                data = chunk.get("data", {})
+
+                if step == "error":
+                    yield _sse("error", {"message": message})
+                    break
+                elif step == "done":
+                    yield _sse("done", {
+                        "analysis": data.get("analysis", ""),
+                        "critic_score": data.get("critic_score"),
+                        "retry_count": data.get("retry_count", 0),
+                        "message": "分析完成"
+                    })
+                    break
+                else:
+                    yield _sse("progress", {
+                        "step": step,
+                        "message": message
+                    })
 
         except Exception as e:
             yield _sse("error", {"message": str(e)})
 
     return StreamingResponse(
-        event_stream(),
+        event_generator(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no"
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive"
         }
     )
 
 
 @app.post("/api/analyze/simple")
 def analyze_simple(request: AnalyzeRequest):
-    """非流式分析（备用）"""
+    """非流式备用接口"""
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
 
@@ -182,7 +220,6 @@ def analyze_simple(request: AnalyzeRequest):
 
 @app.post("/api/export")
 def export_report(request: ExportRequest):
-    """导出对话为Markdown"""
     if not request.messages:
         raise HTTPException(status_code=400, detail="没有可导出的内容")
 
@@ -208,7 +245,6 @@ def export_report(request: ExportRequest):
 
 @app.delete("/api/papers/{filename}")
 def delete_paper(filename: str):
-    """删除论文"""
     try:
         from tools import collection
         results = collection.get(
