@@ -4,12 +4,13 @@ from tools import (
     rag_search_parallel,
     rag_search_multi_paper_parallel,
     llm_call,
+    web_search_via_mcp,
     log
 )
 from config import *
 
-RECENT_TURNS = 5      # 完整保留最近5轮
-SUMMARY_THRESHOLD = 8  # 超过8轮开始压缩早期内容
+RECENT_TURNS = 5
+SUMMARY_THRESHOLD = 8
 
 
 def parse_json_response(response: str) -> dict:
@@ -31,16 +32,9 @@ def parse_json_response(response: str) -> dict:
 
 
 def build_history_context(conversation_history: list) -> str:
-    """
-    滑动窗口 + 摘要压缩
-    - 最近5轮：完整保留
-    - 更早的轮次：压缩成摘要
-    支持任意多轮对话
-    """
     if not conversation_history:
         return ""
 
-    # 把 list of dict 转成轮次列表
     turns = []
     i = 0
     while i < len(conversation_history) - 1:
@@ -67,22 +61,26 @@ def build_history_context(conversation_history: list) -> str:
         recent_turns = turns[-RECENT_TURNS:]
 
         if total > SUMMARY_THRESHOLD:
-            # 调用LLM压缩早期轮次
             old_text = "\n".join(
                 f"用户：{u[:200]}\n助手：{a[:300]}"
                 for u, a in old_turns
             )
             try:
                 summary = llm_call(
-                    "你是对话摘要助手。将以下多轮对话压缩成150字以内的摘要，保留关键信息。只返回摘要。",
+                    "你是对话摘要助手。将以下多轮对话压缩成150字以内摘要，保留关键信息。只返回摘要。",
                     old_text
                 )
-                lines.append(f"【早期对话摘要（共{len(old_turns)}轮）】{summary}")
+                lines.append(
+                    f"【早期对话摘要（共{len(old_turns)}轮）】{summary}"
+                )
             except:
-                lines.append(f"【早期对话】用户已询问了{len(old_turns)}个关于论文的问题。")
+                lines.append(
+                    f"【早期对话（{len(old_turns)}轮）】用户已就论文进行了多轮提问。"
+                )
         else:
-            lines.append(f"【早期对话（{len(old_turns)}轮）】用户已就论文进行了多轮提问。")
-
+            lines.append(
+                f"【早期对话（{len(old_turns)}轮）】用户已就论文进行了多轮提问。"
+            )
         lines.append("")
 
     lines.append(f"【最近{len(recent_turns)}轮完整对话】")
@@ -97,8 +95,12 @@ def build_history_context(conversation_history: list) -> str:
 def supervisor_node(state: dict) -> dict:
     t0 = time.time()
     query = state["query"]
-    history_ctx = build_history_context(state.get("conversation_history", []))
-    history_hint = f"\n\n【对话历史，用于理解追问意图】：\n{history_ctx}" if history_ctx else ""
+    history_ctx = build_history_context(
+        state.get("conversation_history", [])
+    )
+    history_hint = (
+        f"\n\n【对话历史】：\n{history_ctx}" if history_ctx else ""
+    )
 
     system_prompt = """你是论文分析任务的主管Agent。
 分析用户问题，只返回如下JSON，不要其他任何内容：
@@ -109,7 +111,10 @@ def supervisor_node(state: dict) -> dict:
 }"""
 
     try:
-        response = llm_call(system_prompt, f"用户问题：{query}{history_hint}")
+        response = llm_call(
+            system_prompt,
+            f"用户问题：{query}{history_hint}"
+        )
         task_info = parse_json_response(response)
         if not task_info or "search_queries" not in task_info:
             raise ValueError("缺少search_queries字段")
@@ -124,9 +129,12 @@ def supervisor_node(state: dict) -> dict:
     state["task_info"] = task_info
     state["search_queries"] = task_info.get("search_queries", [query])
     turns = len(state.get("conversation_history", [])) // 2
-    log("Supervisor",
-        f"类型={task_info.get('task_type')} | 检索词={state['search_queries']} | 历史={turns}轮",
-        time.time() - t0)
+    log(
+        "Supervisor",
+        f"类型={task_info.get('task_type')} | "
+        f"检索词={state['search_queries']} | 历史={turns}轮",
+        time.time() - t0
+    )
     return state
 
 
@@ -135,21 +143,64 @@ def retriever_node(state: dict) -> dict:
     queries = state.get("search_queries", [state["query"]])
     mode = state.get("mode", "single")
     selected_papers = state.get("selected_papers", [])
+    task_type = state.get("task_info", {}).get("task_type", "其他")
 
-    log("Retriever", f"模式={mode} | 论文={selected_papers} | 查询词={queries}")
+    log(
+        "Retriever",
+        f"模式={mode} | 论文={selected_papers} | 查询词={queries}"
+    )
 
+    # ===== RAG向量检索 =====
     if mode == "single" and selected_papers:
-        context = rag_search_parallel(queries, source_filter=[selected_papers[0]])
+        context = rag_search_parallel(
+            queries, source_filter=[selected_papers[0]]
+        )
         state["context"] = context
         state["compare_contexts"] = None
     elif mode == "compare" and selected_papers:
-        compare_contexts = rag_search_multi_paper_parallel(queries, selected_papers)
+        compare_contexts = rag_search_multi_paper_parallel(
+            queries, selected_papers
+        )
         state["compare_contexts"] = compare_contexts
         state["context"] = None
     else:
         context = rag_search_parallel(queries)
         state["context"] = context
         state["compare_contexts"] = None
+
+    # ===== MCP联网补充检索 =====
+    # 当检索内容不足或需要最新对比信息时，通过MCP调用DuckDuckGo补充
+    current_context = state.get("context", "") or ""
+    context_too_short = (
+        len(current_context) < 200 and
+        "未找到" not in current_context
+    )
+    needs_latest_info = task_type in ["方法对比", "实验结果"]
+
+    if context_too_short or needs_latest_info:
+        try:
+            log("MCP", "启动DuckDuckGo联网补充搜索...")
+            web_result = web_search_via_mcp(queries[0])
+
+            if web_result and "失败" not in web_result and "无返回" not in web_result:
+                supplement = f"\n\n【MCP联网补充信息】\n{web_result}"
+
+                if state.get("context") is not None:
+                    state["context"] = (
+                        state["context"] + supplement
+                        if state["context"]
+                        else supplement
+                    )
+                elif state.get("compare_contexts"):
+                    for paper in state["compare_contexts"]:
+                        state["compare_contexts"][paper] += supplement
+
+                log("MCP", "联网补充搜索完成，已合并到上下文")
+            else:
+                log("MCP", "联网搜索无有效结果，跳过")
+
+        except Exception as e:
+            log("MCP", f"联网搜索失败（不影响主流程）：{e}")
 
     log("Retriever", "检索完成", time.time() - t0)
     return state
@@ -161,19 +212,28 @@ def analyst_node(state: dict) -> dict:
     mode = state.get("mode", "single")
     task_info = state.get("task_info", {})
     retry_feedback = state.get("retry_feedback", "")
-    history_ctx = build_history_context(state.get("conversation_history", []))
+    history_ctx = build_history_context(
+        state.get("conversation_history", [])
+    )
 
-    feedback_text = f"\n\n【上次改进意见，请重点修正】：{retry_feedback}" if retry_feedback else ""
-    history_text = f"\n\n【对话历史】：\n{history_ctx}" if history_ctx else ""
+    feedback_text = (
+        f"\n\n【上次改进意见，请重点修正】：{retry_feedback}"
+        if retry_feedback else ""
+    )
+    history_text = (
+        f"\n\n【对话历史】：\n{history_ctx}"
+        if history_ctx else ""
+    )
     is_followup = bool(history_ctx)
 
     if mode == "single":
         context = state.get("context", "")
         selected_papers = state.get("selected_papers", [])
-        paper_name = selected_papers[0] if selected_papers else "未知论文"
+        paper_name = (
+            selected_papers[0] if selected_papers else "未知论文"
+        )
 
         system_prompt = f"""你是专业的AI论文深度分析专家。
-
 {"重要：这是追问，请基于对话历史继续深入，不要重复已经说过的内容。" if is_followup else ""}
 
 报告格式：
@@ -183,6 +243,7 @@ def analyst_node(state: dict) -> dict:
 
 ## 论文依据
 列举具体内容，标注页码（第X页）
+如果包含图表内容，请明确说明图表展示了什么
 
 ## 深度分析
 结合领域背景深入解读
@@ -199,7 +260,7 @@ def analyst_node(state: dict) -> dict:
 {history_text}
 {feedback_text}
 
-论文相关内容：
+论文相关内容（含文字和图表描述）：
 {context}"""
 
     else:
@@ -288,11 +349,17 @@ def critic_node(state: dict) -> dict:
         avg_score = float(evaluation.get("average", 8.0))
         passed = avg_score >= CRITIC_THRESHOLD
         feedback = evaluation.get("feedback", "")
-        scores = (f"完整性={evaluation.get('completeness')} "
-                  f"证据={evaluation.get('evidence')} "
-                  f"深度={evaluation.get('depth')} "
-                  f"均分={avg_score:.1f}")
-        log("Critic", f"{scores} → {'✅通过' if passed else '❌打回'}", time.time() - t0)
+        scores = (
+            f"完整性={evaluation.get('completeness')} "
+            f"证据={evaluation.get('evidence')} "
+            f"深度={evaluation.get('depth')} "
+            f"均分={avg_score:.1f}"
+        )
+        log(
+            "Critic",
+            f"{scores} → {'✅通过' if passed else '❌打回'}",
+            time.time() - t0
+        )
         if not passed and feedback:
             log("Critic", f"改进：{feedback}")
 

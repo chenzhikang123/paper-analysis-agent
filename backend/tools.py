@@ -1,5 +1,7 @@
 import os
 import time
+import json
+import subprocess
 import requests
 import chromadb
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -48,10 +50,14 @@ def rerank(query: str, documents: list) -> list:
     }
     try:
         t0 = time.time()
-        response = requests.post(url, json=payload, headers=headers, timeout=30)
+        response = requests.post(
+            url, json=payload, headers=headers, timeout=30
+        )
         response.raise_for_status()
         results = response.json()["results"]
-        ranked = sorted(results, key=lambda x: x["relevance_score"], reverse=True)
+        ranked = sorted(
+            results, key=lambda x: x["relevance_score"], reverse=True
+        )
         log("Rerank", f"完成 Top{TOP_K_RERANK}", time.time() - t0)
         return [r["document"]["text"] for r in ranked]
     except Exception as e:
@@ -88,7 +94,9 @@ def _single_query(query: str, source_filter: list = None) -> tuple:
         return [], []
 
 
-def _format_context(docs: list, metas: list, reranked_docs: list) -> str:
+def _format_context(
+    docs: list, metas: list, reranked_docs: list
+) -> str:
     context_parts = []
     for doc in reranked_docs:
         idx = docs.index(doc) if doc in docs else 0
@@ -97,11 +105,15 @@ def _format_context(docs: list, metas: list, reranked_docs: list) -> str:
         source = meta.get("source", "未知")
         doc_type = meta.get("type", "text")
         type_label = "图表" if doc_type == "image" else "文字"
-        context_parts.append(f"[{source} · 第{page}页 · {type_label}]\n{doc}")
+        context_parts.append(
+            f"[{source} · 第{page}页 · {type_label}]\n{doc}"
+        )
     return "\n\n---\n\n".join(context_parts)
 
 
-def rag_search_parallel(queries: list, source_filter: list = None) -> str:
+def rag_search_parallel(
+    queries: list, source_filter: list = None
+) -> str:
     t0 = time.time()
     all_docs = []
     all_metas = []
@@ -118,7 +130,11 @@ def rag_search_parallel(queries: list, source_filter: list = None) -> str:
                     all_docs.append(doc)
                     all_metas.append(meta)
 
-    log("并行检索", f"{len(queries)}个query，去重后{len(all_docs)}条", time.time() - t0)
+    log(
+        "并行检索",
+        f"{len(queries)}个query，去重后{len(all_docs)}条",
+        time.time() - t0
+    )
 
     if not all_docs:
         return "未找到相关内容"
@@ -127,7 +143,9 @@ def rag_search_parallel(queries: list, source_filter: list = None) -> str:
     return _format_context(all_docs, all_metas, reranked_docs)
 
 
-def rag_search_multi_paper_parallel(queries: list, paper_names: list) -> dict:
+def rag_search_multi_paper_parallel(
+    queries: list, paper_names: list
+) -> dict:
     t0 = time.time()
     results = {}
 
@@ -135,7 +153,9 @@ def rag_search_multi_paper_parallel(queries: list, paper_names: list) -> dict:
         context = rag_search_parallel(queries, source_filter=[paper])
         return paper, context
 
-    with ThreadPoolExecutor(max_workers=min(len(paper_names), 4)) as executor:
+    with ThreadPoolExecutor(
+        max_workers=min(len(paper_names), 4)
+    ) as executor:
         futures = {
             executor.submit(search_one_paper, paper): paper
             for paper in paper_names
@@ -144,7 +164,11 @@ def rag_search_multi_paper_parallel(queries: list, paper_names: list) -> dict:
             paper, context = future.result()
             results[paper] = context
 
-    log("多论文并行检索", f"{len(paper_names)}篇完成", time.time() - t0)
+    log(
+        "多论文并行检索",
+        f"{len(paper_names)}篇完成",
+        time.time() - t0
+    )
     return results
 
 
@@ -169,7 +193,9 @@ def get_all_sources() -> list:
         results = collection.get(include=["metadatas"])
         if not results["metadatas"]:
             return []
-        return sorted(list(set(m["source"] for m in results["metadatas"])))
+        return sorted(list(set(
+            m["source"] for m in results["metadatas"]
+        )))
     except:
         return []
 
@@ -180,8 +206,14 @@ def get_source_stats(source: str) -> dict:
             where={"source": {"$eq": source}},
             include=["metadatas"]
         )
-        text_count = sum(1 for m in results["metadatas"] if m.get("type") == "text")
-        image_count = sum(1 for m in results["metadatas"] if m.get("type") == "image")
+        text_count = sum(
+            1 for m in results["metadatas"]
+            if m.get("type") == "text"
+        )
+        image_count = sum(
+            1 for m in results["metadatas"]
+            if m.get("type") == "image"
+        )
         return {
             "source": source,
             "text_chunks": text_count,
@@ -189,4 +221,102 @@ def get_source_stats(source: str) -> dict:
             "total": len(results["metadatas"])
         }
     except:
-        return {"source": source, "text_chunks": 0, "image_chunks": 0, "total": 0}
+        return {
+            "source": source,
+            "text_chunks": 0,
+            "image_chunks": 0,
+            "total": 0
+        }
+
+
+# ==================== MCP工具调用 ====================
+
+MCP_SERVER_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "mcp_server.py"
+)
+
+
+def call_mcp_tool(tool_name: str, arguments: dict) -> str:
+    """通过标准输入输出调用MCP Server"""
+    try:
+        init_request = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agent", "version": "1.0"}
+            },
+            "id": 0
+        })
+
+        tool_request = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            },
+            "id": 1
+        })
+
+        input_data = init_request + "\n" + tool_request + "\n"
+
+        result = subprocess.run(
+            ["python", MCP_SERVER_PATH],
+            input=input_data,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",        # 指定UTF-8编码
+            errors="replace"          # 无法解码的字符用?替换
+        )
+
+        if result.stdout:
+            lines = [
+                l.strip()
+                for l in result.stdout.strip().split("\n")
+                if l.strip()
+            ]
+            for line in reversed(lines):
+                try:
+                    response = json.loads(line)
+                    if response.get("id") == 1:
+                        content = (
+                            response.get("result", {}).get("content", [])
+                        )
+                        if content:
+                            return content[0].get("text", "")
+                except:
+                    continue
+
+        return "MCP工具调用无返回"
+
+    except subprocess.TimeoutExpired:
+        return "MCP工具调用超时"
+    except Exception as e:
+        log("MCP", f"调用失败：{e}")
+        return f"MCP调用失败：{str(e)}"
+
+
+def web_search_via_mcp(query: str, max_results: int = 3) -> str:
+    """通过MCP调用DuckDuckGo联网搜索"""
+    t0 = time.time()
+    result = call_mcp_tool(
+        "web_search",
+        {"query": query, "max_results": max_results}
+    )
+    log("MCP-搜索", f"'{query[:20]}' 完成", time.time() - t0)
+    return result
+
+
+def get_stats_via_mcp(paper_name: str = None) -> str:
+    """通过MCP获取论文统计"""
+    args = {"paper_name": paper_name} if paper_name else {}
+    return call_mcp_tool("get_paper_stats", args)
+
+
+def calculate_via_mcp(expression: str) -> str:
+    """通过MCP执行数学计算"""
+    return call_mcp_tool("calculate", {"expression": expression})
