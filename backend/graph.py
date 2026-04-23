@@ -12,7 +12,9 @@ class AgentState(TypedDict):
     task_info: Optional[dict]
     search_queries: Optional[list]
     context: Optional[str]
+    image_files: Optional[list]        # 单篇模式检索到的图片
     compare_contexts: Optional[dict]
+    compare_images: Optional[dict]     # 对比模式各论文的图片
     analysis: Optional[str]
     passed: Optional[bool]
     critic_score: Optional[float]
@@ -63,7 +65,6 @@ def run_analysis(
     selected_papers: list = None,
     conversation_history: list = None
 ) -> dict:
-    """非流式版本（备用）"""
     initial_state = {
         "query": query,
         "mode": mode,
@@ -72,7 +73,9 @@ def run_analysis(
         "task_info": None,
         "search_queries": None,
         "context": None,
+        "image_files": [],
         "compare_contexts": None,
+        "compare_images": None,
         "analysis": None,
         "passed": None,
         "critic_score": None,
@@ -80,14 +83,8 @@ def run_analysis(
         "retry_count": 0
     }
 
-    mode_label = "单篇分析" if mode == "single" else "多篇对比"
-    history_turns = len(conversation_history) // 2 if conversation_history else 0
     print(f"\n{'='*50}")
-    print(f"[开始{mode_label}] {query}")
-    if selected_papers:
-        print(f"[选中论文] {selected_papers}")
-    if history_turns > 0:
-        print(f"[历史轮数] {history_turns} 轮")
+    print(f"[开始分析] {query}")
     print(f"{'='*50}")
 
     result = graph.invoke(initial_state)
@@ -105,7 +102,6 @@ def run_analysis_stream(
     selected_papers: list = None,
     conversation_history: list = None
 ):
-    """流式版本：只执行一遍，边执行边推送进度"""
     initial_state = {
         "query": query,
         "mode": mode,
@@ -114,7 +110,9 @@ def run_analysis_stream(
         "task_info": None,
         "search_queries": None,
         "context": None,
+        "image_files": [],
         "compare_contexts": None,
+        "compare_images": None,
         "analysis": None,
         "passed": None,
         "critic_score": None,
@@ -127,32 +125,30 @@ def run_analysis_stream(
         "retriever": "Retriever：并行检索相关内容...",
         "analyst": "Analyst：基于检索内容生成分析报告...",
         "critic": "Critic：评审报告质量...",
-        "retry_counter": "Critic评分不达标，重新生成分析..."
+        "retry_counter": "Critic评分不达标，重新生成..."
     }
 
     print(f"\n{'='*50}")
-    print(f"[流式{'单篇' if mode=='single' else '对比'}分析] {query}")
+    print(f"[流式分析] {query}")
     print(f"{'='*50}")
 
-    # 保存最终state
     final_state = dict(initial_state)
 
     for chunk in graph.stream(initial_state, stream_mode="updates"):
         for node_name, node_output in chunk.items():
-            # 合并state
             final_state.update(node_output)
 
             msg = step_messages.get(node_name, f"{node_name} 执行中...")
 
             if node_name == "retriever":
-                context = node_output.get("context", "")
-                msg = "Retriever：检索完成，找到相关内容" if context and "未找到" not in context else "Retriever：检索完成"
+                img_count = len(node_output.get("image_files") or [])
+                msg = f"Retriever：检索完成，找到相关内容（含{img_count}张图片）"
 
             if node_name == "critic":
                 score = node_output.get("critic_score")
                 passed = node_output.get("passed", True)
                 if score:
-                    msg = f"Critic：评审{'通过' if passed else '不通过'}（{score:.1f}/10）"
+                    msg = f"Critic：{'评审通过' if passed else '不通过'}（{score:.1f}/10）"
 
             if node_name == "retry_counter":
                 retry_count = node_output.get("retry_count", 1)
@@ -161,13 +157,20 @@ def run_analysis_stream(
             print(f"[流式] {node_name} → {msg}")
             yield {"step": node_name, "message": msg, "data": {}}
 
-    # 流式结束，推送最终结果
+    # 推送最终结果，包含图片文件列表
+    image_files = final_state.get("image_files") or []
+    compare_images = final_state.get("compare_images") or {}
+    all_images = list(image_files)
+    for imgs in compare_images.values():
+        all_images.extend(imgs)
+
     yield {
         "step": "done",
         "message": "分析完成",
         "data": {
             "analysis": final_state.get("analysis", ""),
             "critic_score": final_state.get("critic_score"),
-            "retry_count": final_state.get("retry_count", 0)
+            "retry_count": final_state.get("retry_count", 0),
+            "image_files": list(set(all_images))
         }
     }

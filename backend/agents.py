@@ -152,24 +152,29 @@ def retriever_node(state: dict) -> dict:
 
     # ===== RAG向量检索 =====
     if mode == "single" and selected_papers:
-        context = rag_search_parallel(
+        context, image_files = rag_search_parallel(
             queries, source_filter=[selected_papers[0]]
         )
         state["context"] = context
+        state["image_files"] = image_files
         state["compare_contexts"] = None
+        state["compare_images"] = None
     elif mode == "compare" and selected_papers:
-        compare_contexts = rag_search_multi_paper_parallel(
+        compare_contexts, compare_images = rag_search_multi_paper_parallel(
             queries, selected_papers
         )
         state["compare_contexts"] = compare_contexts
+        state["compare_images"] = compare_images
         state["context"] = None
+        state["image_files"] = []
     else:
-        context = rag_search_parallel(queries)
+        context, image_files = rag_search_parallel(queries)
         state["context"] = context
+        state["image_files"] = image_files
         state["compare_contexts"] = None
+        state["compare_images"] = None
 
-    # ===== MCP联网补充检索 =====
-    # 当检索内容不足或需要最新对比信息时，通过MCP调用DuckDuckGo补充
+    # ===== MCP联网补充 =====
     current_context = state.get("context", "") or ""
     context_too_short = (
         len(current_context) < 200 and
@@ -179,30 +184,23 @@ def retriever_node(state: dict) -> dict:
 
     if context_too_short or needs_latest_info:
         try:
-            log("MCP", "启动DuckDuckGo联网补充搜索...")
+            log("MCP", "启动联网补充搜索...")
             web_result = web_search_via_mcp(queries[0])
-
-            if web_result and "失败" not in web_result and "无返回" not in web_result:
-                supplement = f"\n\n【MCP联网补充信息】\n{web_result}"
-
+            if (web_result and
+                    "失败" not in web_result and
+                    "无返回" not in web_result):
+                supplement = f"\n\n【MCP联网补充】\n{web_result}"
                 if state.get("context") is not None:
                     state["context"] = (
                         state["context"] + supplement
-                        if state["context"]
-                        else supplement
+                        if state["context"] else supplement
                     )
-                elif state.get("compare_contexts"):
-                    for paper in state["compare_contexts"]:
-                        state["compare_contexts"][paper] += supplement
-
-                log("MCP", "联网补充搜索完成，已合并到上下文")
-            else:
-                log("MCP", "联网搜索无有效结果，跳过")
-
+                log("MCP", "联网补充完成")
         except Exception as e:
             log("MCP", f"联网搜索失败（不影响主流程）：{e}")
 
-    log("Retriever", "检索完成", time.time() - t0)
+    img_count = len(state.get("image_files") or [])
+    log("Retriever", f"检索完成，图片={img_count}张", time.time() - t0)
     return state
 
 
@@ -217,21 +215,17 @@ def analyst_node(state: dict) -> dict:
     )
 
     feedback_text = (
-        f"\n\n【上次改进意见，请重点修正】：{retry_feedback}"
-        if retry_feedback else ""
+        f"\n\n【上次改进意见】：{retry_feedback}" if retry_feedback else ""
     )
     history_text = (
-        f"\n\n【对话历史】：\n{history_ctx}"
-        if history_ctx else ""
+        f"\n\n【对话历史】：\n{history_ctx}" if history_ctx else ""
     )
     is_followup = bool(history_ctx)
 
     if mode == "single":
         context = state.get("context", "")
         selected_papers = state.get("selected_papers", [])
-        paper_name = (
-            selected_papers[0] if selected_papers else "未知论文"
-        )
+        paper_name = selected_papers[0] if selected_papers else "未知论文"
 
         system_prompt = f"""你是专业的AI论文深度分析专家。
 {"重要：这是追问，请基于对话历史继续深入，不要重复已经说过的内容。" if is_followup else ""}
@@ -243,7 +237,7 @@ def analyst_node(state: dict) -> dict:
 
 ## 论文依据
 列举具体内容，标注页码（第X页）
-如果包含图表内容，请明确说明图表展示了什么
+如果有图表内容，请说明图表展示了什么
 
 ## 深度分析
 结合领域背景深入解读
@@ -260,7 +254,7 @@ def analyst_node(state: dict) -> dict:
 {history_text}
 {feedback_text}
 
-论文相关内容（含文字和图表描述）：
+论文相关内容：
 {context}"""
 
     else:
@@ -268,10 +262,12 @@ def analyst_node(state: dict) -> dict:
         selected_papers = state.get("selected_papers", [])
         compare_text = ""
         for paper, ctx in compare_contexts.items():
-            compare_text += f"\n\n{'='*40}\n论文：{paper}\n{'='*40}\n{ctx}"
+            compare_text += (
+                f"\n\n{'='*40}\n论文：{paper}\n{'='*40}\n{ctx}"
+            )
 
         system_prompt = f"""你是专业的AI论文对比分析专家。
-{"重要：这是追问，请基于对话历史继续深入，不要重复已说内容。" if is_followup else ""}
+{"重要：这是追问，请基于对话历史继续深入。" if is_followup else ""}
 
 报告格式：
 
@@ -314,7 +310,7 @@ def critic_node(state: dict) -> dict:
         return state
 
     mode_hint = (
-        "对比报告必须有清晰的横向比较，不能只分别描述各论文"
+        "对比报告必须有清晰的横向比较"
         if mode == "compare"
         else "单篇报告必须有具体页码引用，改进建议必须具体可操作"
     )
@@ -333,7 +329,7 @@ def critic_node(state: dict) -> dict:
   "evidence": 分数,
   "depth": 分数,
   "average": 三项平均分,
-  "feedback": "具体改进意见（average<7时必填）",
+  "feedback": "具体改进意见",
   "passed": average>=7.0时为true否则false
 }}"""
 

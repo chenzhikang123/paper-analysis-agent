@@ -96,24 +96,42 @@ def _single_query(query: str, source_filter: list = None) -> tuple:
 
 def _format_context(
     docs: list, metas: list, reranked_docs: list
-) -> str:
+) -> tuple[str, list]:
+    """
+    格式化检索结果
+    返回：(context文字, image_files列表)
+    """
     context_parts = []
+    image_files = []
+
     for doc in reranked_docs:
         idx = docs.index(doc) if doc in docs else 0
         meta = metas[idx] if idx < len(metas) else {}
         page = meta.get("page", "?")
         source = meta.get("source", "未知")
         doc_type = meta.get("type", "text")
+        image_file = meta.get("image_file", "")
         type_label = "图表" if doc_type == "image" else "文字"
+
         context_parts.append(
             f"[{source} · 第{page}页 · {type_label}]\n{doc}"
         )
-    return "\n\n---\n\n".join(context_parts)
+
+        # 收集有效的图片文件名
+        if doc_type == "image" and image_file:
+            img_path = os.path.join(IMAGE_SAVE_DIR, image_file)
+            if os.path.exists(img_path) and image_file not in image_files:
+                image_files.append(image_file)
+
+    return "\n\n---\n\n".join(context_parts), image_files
 
 
 def rag_search_parallel(
     queries: list, source_filter: list = None
-) -> str:
+) -> tuple[str, list]:
+    """
+    并行检索，返回(context, image_files)
+    """
     t0 = time.time()
     all_docs = []
     all_metas = []
@@ -137,7 +155,7 @@ def rag_search_parallel(
     )
 
     if not all_docs:
-        return "未找到相关内容"
+        return "未找到相关内容", []
 
     reranked_docs = rerank(queries[0], all_docs)
     return _format_context(all_docs, all_metas, reranked_docs)
@@ -145,13 +163,20 @@ def rag_search_parallel(
 
 def rag_search_multi_paper_parallel(
     queries: list, paper_names: list
-) -> dict:
+) -> tuple[dict, dict]:
+    """
+    多论文并行检索
+    返回：(compare_contexts字典, compare_images字典)
+    """
     t0 = time.time()
-    results = {}
+    contexts = {}
+    images = {}
 
     def search_one_paper(paper: str) -> tuple:
-        context = rag_search_parallel(queries, source_filter=[paper])
-        return paper, context
+        context, image_files = rag_search_parallel(
+            queries, source_filter=[paper]
+        )
+        return paper, context, image_files
 
     with ThreadPoolExecutor(
         max_workers=min(len(paper_names), 4)
@@ -161,15 +186,12 @@ def rag_search_multi_paper_parallel(
             for paper in paper_names
         }
         for future in as_completed(futures):
-            paper, context = future.result()
-            results[paper] = context
+            paper, context, image_files = future.result()
+            contexts[paper] = context
+            images[paper] = image_files
 
-    log(
-        "多论文并行检索",
-        f"{len(paper_names)}篇完成",
-        time.time() - t0
-    )
-    return results
+    log("多论文并行检索", f"{len(paper_names)}篇完成", time.time() - t0)
+    return contexts, images
 
 
 def llm_call(system_prompt: str, user_prompt: str) -> str:
@@ -207,12 +229,10 @@ def get_source_stats(source: str) -> dict:
             include=["metadatas"]
         )
         text_count = sum(
-            1 for m in results["metadatas"]
-            if m.get("type") == "text"
+            1 for m in results["metadatas"] if m.get("type") == "text"
         )
         image_count = sum(
-            1 for m in results["metadatas"]
-            if m.get("type") == "image"
+            1 for m in results["metadatas"] if m.get("type") == "image"
         )
         return {
             "source": source,
@@ -238,7 +258,6 @@ MCP_SERVER_PATH = os.path.join(
 
 
 def call_mcp_tool(tool_name: str, arguments: dict) -> str:
-    """通过标准输入输出调用MCP Server"""
     try:
         init_request = json.dumps({
             "jsonrpc": "2.0",
@@ -254,10 +273,7 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
         tool_request = json.dumps({
             "jsonrpc": "2.0",
             "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments
-            },
+            "params": {"name": tool_name, "arguments": arguments},
             "id": 1
         })
 
@@ -269,8 +285,8 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
             capture_output=True,
             text=True,
             timeout=30,
-            encoding="utf-8",        # 指定UTF-8编码
-            errors="replace"          # 无法解码的字符用?替换
+            encoding="utf-8",
+            errors="replace"
         )
 
         if result.stdout:
@@ -301,7 +317,6 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
 
 
 def web_search_via_mcp(query: str, max_results: int = 3) -> str:
-    """通过MCP调用DuckDuckGo联网搜索"""
     t0 = time.time()
     result = call_mcp_tool(
         "web_search",
@@ -312,11 +327,9 @@ def web_search_via_mcp(query: str, max_results: int = 3) -> str:
 
 
 def get_stats_via_mcp(paper_name: str = None) -> str:
-    """通过MCP获取论文统计"""
     args = {"paper_name": paper_name} if paper_name else {}
     return call_mcp_tool("get_paper_stats", args)
 
 
 def calculate_via_mcp(expression: str) -> str:
-    """通过MCP执行数学计算"""
     return call_mcp_tool("calculate", {"expression": expression})

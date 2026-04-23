@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 
 os.chdir(Path(__file__).parent)
@@ -14,10 +14,11 @@ os.chdir(Path(__file__).parent)
 from ingest import ingest_pdf, list_ingested_sources
 from tools import get_all_sources, get_source_stats
 from graph import run_analysis, run_analysis_stream
-from config import UPLOAD_DIR, OUTPUT_DIR
+from config import UPLOAD_DIR, OUTPUT_DIR, IMAGE_SAVE_DIR
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(IMAGE_SAVE_DIR, exist_ok=True)
 
 app = FastAPI(title="论文分析Agent API", version="1.0.0")
 
@@ -47,14 +48,13 @@ def _sse(event: str, data: dict) -> str:
 
 @app.get("/")
 def root():
-    return {"status": "ok", "message": "论文分析Agent后端运行中"}
+    return {"status": "ok"}
 
 
 @app.get("/api/papers")
 def get_papers():
     try:
-        papers = get_all_sources()
-        return {"papers": papers}
+        return {"papers": get_all_sources()}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -67,6 +67,15 @@ def get_papers_stats():
         return {"stats": stats}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/images/{filename}")
+def get_image(filename: str):
+    """提供图片文件访问"""
+    img_path = os.path.join(IMAGE_SAVE_DIR, filename)
+    if not os.path.exists(img_path):
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(img_path, media_type="image/png")
 
 
 @app.post("/api/ingest")
@@ -98,12 +107,6 @@ async def upload_paper(
 
 @app.post("/api/analyze")
 async def analyze_stream(request: AnalyzeRequest):
-    """
-    SSE流式分析接口
-    前端通过EventSource或fetch+ReadableStream接收
-    每个Agent节点执行完毕推送一次进度
-    最后推送done事件包含完整分析结果
-    """
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
     if not request.selected_papers:
@@ -113,19 +116,16 @@ async def analyze_stream(request: AnalyzeRequest):
 
     async def event_generator():
         try:
-            # 推送开始信号
             yield _sse("start", {
-                "message": f"开始{'对比分析' if request.mode == 'compare' else '分析'}...",
+                "message": "开始分析...",
                 "papers": request.selected_papers,
                 "mode": request.mode
             })
 
-            # 在线程池里运行同步的Agent流式生成器
             loop = asyncio.get_event_loop()
             queue = asyncio.Queue()
 
             def run_stream():
-                """在子线程里运行Agent，把每步结果放入队列"""
                 try:
                     for chunk in run_analysis_stream(
                         query=request.query,
@@ -134,29 +134,28 @@ async def analyze_stream(request: AnalyzeRequest):
                         conversation_history=request.conversation_history
                     ):
                         asyncio.run_coroutine_threadsafe(
-                            queue.put(chunk),
-                            loop
+                            queue.put(chunk), loop
                         )
                 except Exception as e:
                     asyncio.run_coroutine_threadsafe(
-                        queue.put({"step": "error", "message": str(e), "data": {}}),
+                        queue.put({
+                            "step": "error",
+                            "message": str(e),
+                            "data": {}
+                        }),
                         loop
                     )
                 finally:
                     asyncio.run_coroutine_threadsafe(
-                        queue.put(None),  # 结束信号
-                        loop
+                        queue.put(None), loop
                     )
 
-            # 在线程池启动Agent
             import concurrent.futures
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             loop.run_in_executor(executor, run_stream)
 
-            # 从队列里取结果推送给前端
             while True:
                 chunk = await queue.get()
-
                 if chunk is None:
                     break
 
@@ -172,7 +171,7 @@ async def analyze_stream(request: AnalyzeRequest):
                         "analysis": data.get("analysis", ""),
                         "critic_score": data.get("critic_score"),
                         "retry_count": data.get("retry_count", 0),
-                        "message": "分析完成"
+                        "image_files": data.get("image_files", [])
                     })
                     break
                 else:
@@ -197,10 +196,8 @@ async def analyze_stream(request: AnalyzeRequest):
 
 @app.post("/api/analyze/simple")
 def analyze_simple(request: AnalyzeRequest):
-    """非流式备用接口"""
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
-
     try:
         result = run_analysis(
             query=request.query,
@@ -208,11 +205,18 @@ def analyze_simple(request: AnalyzeRequest):
             selected_papers=request.selected_papers,
             conversation_history=request.conversation_history
         )
+        image_files = result.get("image_files") or []
+        compare_images = result.get("compare_images") or {}
+        all_images = list(image_files)
+        for imgs in compare_images.values():
+            all_images.extend(imgs)
+
         return {
             "success": True,
             "analysis": result.get("analysis", ""),
             "critic_score": result.get("critic_score"),
-            "retry_count": result.get("retry_count", 0)
+            "retry_count": result.get("retry_count", 0),
+            "image_files": list(set(all_images))
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -222,18 +226,15 @@ def analyze_simple(request: AnalyzeRequest):
 def export_report(request: ExportRequest):
     if not request.messages:
         raise HTTPException(status_code=400, detail="没有可导出的内容")
-
     try:
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"report_{ts}.md"
         path = os.path.join(OUTPUT_DIR, filename)
-
         with open(path, "w", encoding="utf-8") as f:
             f.write(f"# 论文分析报告\n\n生成时间：{ts}\n\n---\n\n")
             for msg in request.messages:
                 role = "用户" if msg.get("role") == "user" else "分析结果"
                 f.write(f"## {role}\n\n{msg.get('content', '')}\n\n---\n\n")
-
         return {
             "success": True,
             "filename": filename,
@@ -249,8 +250,16 @@ def delete_paper(filename: str):
         from tools import collection
         results = collection.get(
             where={"source": {"$eq": filename}},
-            include=["documents"]
+            include=["metadatas"]
         )
+        # 删除相关图片文件
+        for meta in results.get("metadatas", []):
+            img_file = meta.get("image_file", "")
+            if img_file:
+                img_path = os.path.join(IMAGE_SAVE_DIR, img_file)
+                if os.path.exists(img_path):
+                    os.remove(img_path)
+
         if results["ids"]:
             collection.delete(ids=results["ids"])
 

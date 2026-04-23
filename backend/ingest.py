@@ -1,8 +1,10 @@
 import os
 import fitz
 import base64
+import hashlib
 import chromadb
 from openai import OpenAI
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
 
 client = OpenAI(
@@ -12,6 +14,7 @@ client = OpenAI(
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(CHROMA_PATH, exist_ok=True)
+os.makedirs(IMAGE_SAVE_DIR, exist_ok=True)
 
 chroma_client = chromadb.PersistentClient(path=CHROMA_PATH)
 collection = chroma_client.get_or_create_collection(
@@ -28,10 +31,35 @@ def get_embedding(text: str) -> list:
     return response.data[0].embedding
 
 
-def analyze_image_with_vlm(image_bytes: bytes, page_num: int) -> str:
-    """调用Qwen3-VL分析图表内容"""
+def save_image(
+    image_bytes: bytes,
+    filename: str,
+    page_num: int,
+    img_index: int
+) -> str:
+    """保存图片到本地，返回图片文件名"""
+    base = os.path.splitext(filename)[0]
+    img_filename = f"{base}_p{page_num}_i{img_index}.png"
+    img_path = os.path.join(IMAGE_SAVE_DIR, img_filename)
+    with open(img_path, "wb") as f:
+        f.write(image_bytes)
+    return img_filename
+
+
+def analyze_image_with_vlm(
+    image_bytes: bytes,
+    page_num: int,
+    img_index: int,
+    filename: str
+) -> dict:
+    """
+    调用Qwen3-VL分析图表，同时保存图片
+    返回：{"description": str, "image_file": str}
+    """
     try:
+        img_filename = save_image(image_bytes, filename, page_num, img_index)
         img_base64 = base64.b64encode(image_bytes).decode("utf-8")
+
         response = client.chat.completions.create(
             model=VLM_MODEL,
             messages=[
@@ -60,26 +88,61 @@ def analyze_image_with_vlm(image_bytes: bytes, page_num: int) -> str:
             max_tokens=500
         )
         description = response.choices[0].message.content
-        return f"[图表描述 · 第{page_num}页]\n{description}"
+        return {
+            "description": f"[图表描述 · 第{page_num}页]\n{description}",
+            "image_file": img_filename
+        }
+
     except Exception as e:
-        print(f"\n[VLM解析失败] 第{page_num}页：{e}")
-        return ""
+        print(f"\n[VLM解析失败] 第{page_num}页图片{img_index}：{e}")
+        return {"description": "", "image_file": ""}
 
 
-def extract_chunks_from_pdf(pdf_path: str, extract_images: bool = True) -> list:
-    """提取PDF文字块和图表描述块"""
+def is_valid_image(image_bytes: bytes, img_w: int, img_h: int) -> bool:
+    """
+    判断图片是否值得用VLM解析
+    过滤掉：太小的图标、细长的分割线、重复图片
+    """
+    # 字节数过小
+    if len(image_bytes) < IMAGE_MIN_BYTES:
+        return False
+
+    # 像素太小
+    if img_w < 150 or img_h < 150:
+        return False
+
+    # 面积过小
+    if img_w * img_h < IMAGE_MIN_AREA:
+        return False
+
+    # 宽高比过大（细长的分割线、箭头等）
+    ratio = max(img_w, img_h) / max(min(img_w, img_h), 1)
+    if ratio > IMAGE_MAX_RATIO:
+        return False
+
+    return True
+
+
+def extract_chunks_from_pdf(
+    pdf_path: str,
+    extract_images: bool = True
+) -> list:
+    """提取PDF文字块和图表块，图片并行处理+哈希去重"""
     doc = fitz.open(pdf_path)
     chunks = []
     filename = os.path.basename(pdf_path)
     total_pages = len(doc)
     text_count = 0
-    image_count = 0
+
+    # 收集所有图片任务
+    image_tasks = []
+    processed_hashes = set()  # 哈希去重
 
     for page_num in range(total_pages):
-        print(f"  处理第{page_num+1}/{total_pages}页...", end="\r")
+        print(f"  扫描第{page_num+1}/{total_pages}页...", end="\r")
         page = doc[page_num]
 
-        # 提取文字
+        # ===== 提取文字 =====
         text = page.get_text("text")
         lines = [l.strip() for l in text.split("\n") if l.strip()]
         text = " ".join(lines)
@@ -94,16 +157,17 @@ def extract_chunks_from_pdf(pdf_path: str, extract_images: bool = True) -> list:
                         "text": chunk_text,
                         "page": page_num + 1,
                         "source": filename,
-                        "type": "text"
+                        "type": "text",
+                        "image_file": ""
                     })
                     text_count += 1
                 start = end - CHUNK_OVERLAP
 
-        # 提取图片并用VLM解析
+        # ===== 收集图片 =====
         if extract_images:
             try:
                 image_list = page.get_images(full=True)
-                for img_info in image_list:
+                for img_index, img_info in enumerate(image_list):
                     xref = img_info[0]
                     try:
                         base_image = doc.extract_image(xref)
@@ -111,53 +175,121 @@ def extract_chunks_from_pdf(pdf_path: str, extract_images: bool = True) -> list:
                         img_w = base_image.get("width", 0)
                         img_h = base_image.get("height", 0)
 
-                        # 过滤小图标
-                        if len(image_bytes) < 5000 or img_w < 100 or img_h < 100:
+                        # 过滤无效图片
+                        if not is_valid_image(image_bytes, img_w, img_h):
                             continue
 
-                        print(f"\n  [VLM] 解析第{page_num+1}页图片({img_w}x{img_h})...", end="")
-                        description = analyze_image_with_vlm(image_bytes, page_num + 1)
+                        # 哈希去重：同一张图在PDF里可能被多次引用
+                        img_hash = hashlib.md5(image_bytes).hexdigest()
+                        if img_hash in processed_hashes:
+                            continue
+                        processed_hashes.add(img_hash)
 
-                        if description:
-                            chunks.append({
-                                "text": description,
-                                "page": page_num + 1,
-                                "source": filename,
-                                "type": "image"
-                            })
-                            image_count += 1
-                            print(" 完成")
+                        image_tasks.append({
+                            "image_bytes": image_bytes,
+                            "page_num": page_num + 1,
+                            "img_index": img_index,
+                            "filename": filename,
+                            "img_w": img_w,
+                            "img_h": img_h
+                        })
 
-                    except Exception as e:
-                        print(f"\n  [跳过图片] {e}")
+                    except Exception:
                         continue
             except Exception as e:
                 print(f"\n[页面图片提取失败] 第{page_num+1}页：{e}")
 
     doc.close()
-    print(f"\n[解析完成] {filename}：文字块={text_count}，图表块={image_count}")
+    print(
+        f"\n  文字块={text_count}，"
+        f"有效图片={len(image_tasks)}张"
+        f"（已过滤重复/小图）"
+    )
+
+    # ===== 并行处理图片 =====
+    if image_tasks:
+        print(
+            f"[并行VLM] {len(image_tasks)}张图片，"
+            f"{VLM_PARALLEL_WORKERS}线程并行处理..."
+        )
+        image_count = 0
+
+        with ThreadPoolExecutor(
+            max_workers=VLM_PARALLEL_WORKERS
+        ) as executor:
+            futures = {}
+            for task in image_tasks:
+                future = executor.submit(
+                    analyze_image_with_vlm,
+                    task["image_bytes"],
+                    task["page_num"],
+                    task["img_index"],
+                    task["filename"]
+                )
+                futures[future] = task
+
+            for i, future in enumerate(as_completed(futures)):
+                task = futures[future]
+                print(
+                    f"  图片进度：{i+1}/{len(image_tasks)} "
+                    f"(第{task['page_num']}页 "
+                    f"{task['img_w']}x{task['img_h']})",
+                    end="\r"
+                )
+                try:
+                    result = future.result()
+                    if result["description"]:
+                        chunks.append({
+                            "text": result["description"],
+                            "page": task["page_num"],
+                            "source": filename,
+                            "type": "image",
+                            "image_file": result["image_file"]
+                        })
+                        image_count += 1
+                except Exception as e:
+                    print(f"\n  [跳过图片] {e}")
+
+        print(
+            f"\n[VLM完成] 成功解析{image_count}/{len(image_tasks)}张"
+        )
+
+    print(
+        f"[解析完成] {filename}："
+        f"文字块={text_count}，"
+        f"图表块={len([c for c in chunks if c['type']=='image'])}"
+    )
     return chunks
 
 
 def ingest_pdf(pdf_path: str, extract_images: bool = True):
     """完整入库流程"""
     filename = os.path.basename(pdf_path)
-    print(f"\n[入库开始] {filename}（图表解析：{'开启' if extract_images else '关闭'}）")
+    print(
+        f"\n[入库开始] {filename}"
+        f"（图表解析：{'开启' if extract_images else '关闭'}，"
+        f"并行线程：{VLM_PARALLEL_WORKERS}）"
+    )
 
-    chunks = extract_chunks_from_pdf(pdf_path, extract_images=extract_images)
+    chunks = extract_chunks_from_pdf(
+        pdf_path, extract_images=extract_images
+    )
 
     if not chunks:
         print(f"[警告] {filename} 未提取到有效内容")
         return
 
     print(f"[向量化] 共{len(chunks)}个块...")
-
     success = 0
+
     for i, chunk in enumerate(chunks):
-        print(f"  进度：{i+1}/{len(chunks)}（{chunk['type']}）", end="\r")
+        print(f"  进度：{i+1}/{len(chunks)}", end="\r")
         try:
             embedding = get_embedding(chunk["text"])
-            doc_id = f"{filename}_p{chunk['page']}_{chunk['type']}_{i}"
+            doc_id = (
+                f"{filename}_p{chunk['page']}"
+                f"_{chunk['type']}_{i}"
+            )
             collection.upsert(
                 ids=[doc_id],
                 embeddings=[embedding],
@@ -165,7 +297,8 @@ def ingest_pdf(pdf_path: str, extract_images: bool = True):
                 metadatas=[{
                     "page": chunk["page"],
                     "source": chunk["source"],
-                    "type": chunk["type"]
+                    "type": chunk["type"],
+                    "image_file": chunk.get("image_file", "")
                 }]
             )
             success += 1
@@ -181,7 +314,9 @@ def list_ingested_sources() -> list:
         results = collection.get(include=["metadatas"])
         if not results["metadatas"]:
             return []
-        return list(set(m["source"] for m in results["metadatas"]))
+        return list(set(
+            m["source"] for m in results["metadatas"]
+        ))
     except:
         return []
 
@@ -192,8 +327,14 @@ def get_source_stats(source: str) -> dict:
             where={"source": {"$eq": source}},
             include=["metadatas"]
         )
-        text_count = sum(1 for m in results["metadatas"] if m.get("type") == "text")
-        image_count = sum(1 for m in results["metadatas"] if m.get("type") == "image")
+        text_count = sum(
+            1 for m in results["metadatas"]
+            if m.get("type") == "text"
+        )
+        image_count = sum(
+            1 for m in results["metadatas"]
+            if m.get("type") == "image"
+        )
         return {
             "source": source,
             "text_chunks": text_count,
@@ -201,18 +342,30 @@ def get_source_stats(source: str) -> dict:
             "total": len(results["metadatas"])
         }
     except:
-        return {"source": source, "text_chunks": 0, "image_chunks": 0, "total": 0}
+        return {
+            "source": source,
+            "text_chunks": 0,
+            "image_chunks": 0,
+            "total": 0
+        }
 
 
 if __name__ == "__main__":
     import sys
     no_image = "--no-image" in sys.argv
     test_pdf = os.path.join(UPLOAD_DIR, "test.pdf")
+
     if os.path.exists(test_pdf):
         ingest_pdf(test_pdf, extract_images=not no_image)
         sources = list_ingested_sources()
         for s in sources:
             stats = get_source_stats(s)
-            print(f"{s}：文字={stats['text_chunks']}块，图表={stats['image_chunks']}块")
+            print(
+                f"{s}：文字={stats['text_chunks']}块，"
+                f"图表={stats['image_chunks']}块"
+            )
     else:
         print(f"请把PDF放到 {UPLOAD_DIR} 目录，命名为 test.pdf")
+        print("运行参数：")
+        print("  python ingest.py           # 开启图表解析")
+        print("  python ingest.py --no-image # 跳过图表解析")

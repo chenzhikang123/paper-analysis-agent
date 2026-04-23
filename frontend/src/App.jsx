@@ -43,13 +43,12 @@ export default function App() {
     }
 
     const userMsg = { role: 'user', content: query }
-
-    // 先显示用户消息和等待状态
     setMessages(prev => [...prev, userMsg, {
       role: 'assistant',
       content: '🔍 正在启动分析...',
       isStreaming: true,
-      isNew: false
+      isNew: false,
+      imageFiles: []
     }])
     setLoading(true)
 
@@ -60,11 +59,9 @@ export default function App() {
       conversation_history: history
     }
 
-    // 启动流式请求
     const abort = analyzeStream(
       payload,
 
-      // onProgress：每个Agent步骤更新提示
       (progressMsg) => {
         setMessages(prev => {
           const updated = [...prev]
@@ -79,14 +76,14 @@ export default function App() {
         })
       },
 
-      // onDone：分析完成，显示最终结果
       (result) => {
         const analysis = result.analysis || '分析失败，请重试'
         const score = result.critic_score
         const retries = result.retry_count || 0
+        const imageFiles = result.image_files || []
 
-        let footer = score ? `\n\n---\n*📊 Critic评分：${score}/10*` : ''
-        if (retries > 0) footer += `　·　*🔄 自我反思 ${retries} 次*`
+        let footer = score ? `\n\n---\n*Critic评分：${score}/10*` : ''
+        if (retries > 0) footer += `　·　*自我反思 ${retries} 次*`
 
         setMessages(prev => {
           const updated = [...prev]
@@ -96,7 +93,8 @@ export default function App() {
               role: 'assistant',
               content: analysis + footer,
               isStreaming: false,
-              isNew: true
+              isNew: true,
+              imageFiles
             }
           }
           return updated
@@ -111,7 +109,6 @@ export default function App() {
         setLoading(false)
       },
 
-      // onError：出错处理
       (errMsg) => {
         setMessages(prev => {
           const updated = [...prev]
@@ -121,7 +118,8 @@ export default function App() {
               role: 'assistant',
               content: `❌ 出错：${errMsg}`,
               isStreaming: false,
-              isNew: false
+              isNew: false,
+              imageFiles: []
             }
           }
           return updated
@@ -172,7 +170,6 @@ export default function App() {
 
       <div className="flex-1 flex flex-col overflow-hidden">
 
-        {/* Tab栏 */}
         <div className="bg-white border-b border-gray-100 px-6 flex items-center justify-between">
           <div className="flex gap-1">
             {[
@@ -193,7 +190,6 @@ export default function App() {
             ))}
           </div>
 
-          {/* 当前论文状态 */}
           <div className="flex items-center gap-2">
             {currentPaperInfo ? (
               <div className="flex items-center gap-2 bg-indigo-50 text-indigo-600 text-xs px-3 py-1.5 rounded-full max-w-md">
@@ -213,7 +209,11 @@ export default function App() {
           </div>
         </div>
 
-        <ChatWindow messages={messages} loading={loading} turnCount={turnCount} />
+        <ChatWindow
+          messages={messages}
+          loading={loading}
+          turnCount={turnCount}
+        />
 
         <InputBar
           mode={activeTab}

@@ -1,5 +1,9 @@
 const BASE_URL = 'http://localhost:8000'
 
+export function getImageUrl(filename) {
+  return `${BASE_URL}/api/images/${filename}`
+}
+
 export async function getPapers() {
   const res = await fetch(`${BASE_URL}/api/papers`)
   const data = await res.json()
@@ -21,13 +25,6 @@ export async function uploadPaper(file, extractImages = true) {
   return await res.json()
 }
 
-/**
- * 流式分析接口
- * onProgress: 每个Agent步骤的回调 (message: string) => void
- * onDone: 分析完成的回调 (result: {analysis, critic_score, retry_count}) => void
- * onError: 错误回调 (message: string) => void
- * 返回: abort函数，可以中断请求
- */
 export function analyzeStream(payload, onProgress, onDone, onError) {
   const controller = new AbortController()
 
@@ -54,7 +51,7 @@ export function analyzeStream(payload, onProgress, onDone, onError) {
 
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
-      buffer = lines.pop() // 保留不完整的行
+      buffer = lines.pop()
 
       for (const line of lines) {
         if (line.startsWith('event: ')) {
@@ -69,20 +66,15 @@ export function analyzeStream(payload, onProgress, onDone, onError) {
             } else if (currentEvent === 'error') {
               onError(data.message || '分析出错')
             }
-          } catch (e) {
-            // JSON解析失败忽略
-          }
+          } catch (e) {}
           currentEvent = ''
         }
       }
     }
   }).catch(err => {
-    if (err.name !== 'AbortError') {
-      onError(err.message)
-    }
+    if (err.name !== 'AbortError') onError(err.message)
   })
 
-  // 返回abort函数供外部中断
   return () => controller.abort()
 }
 

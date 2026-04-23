@@ -28,3 +28,12 @@ LLM_TEMPERATURE = 0.3
 
 UPLOAD_DIR = "./uploads"
 OUTPUT_DIR = "./outputs"
+IMAGE_SAVE_DIR = "./images"
+
+# 并行VLM处理线程数
+VLM_PARALLEL_WORKERS = 6
+
+# 图片过滤参数
+IMAGE_MIN_BYTES = 8000      # 最小字节数
+IMAGE_MIN_AREA = 50000      # 最小像素面积（宽x高）
+IMAGE_MAX_RATIO = 8         # 最大宽高比（过滤细长分割线）
