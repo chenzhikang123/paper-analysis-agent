@@ -10,11 +10,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-# 切换工作目录到backend，保证config里的相对路径正确
 os.chdir(Path(__file__).parent)
 
 from ingest import ingest_pdf, list_ingested_sources
-from tools import get_all_sources
+from tools import get_all_sources, get_source_stats
 from graph import run_analysis
 from config import UPLOAD_DIR, OUTPUT_DIR
 
@@ -23,7 +22,6 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 app = FastAPI(title="论文分析Agent API", version="1.0.0")
 
-# 允许前端跨域访问
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -33,20 +31,20 @@ app.add_middleware(
 )
 
 
-# ==================== 数据模型 ====================
-
 class AnalyzeRequest(BaseModel):
     query: str
-    mode: str = "single"                    # "single" 或 "compare"
+    mode: str = "single"
     selected_papers: list[str] = []
-    conversation_history: list[dict] = []   # 多轮记忆
+    conversation_history: list[dict] = []
 
 
 class ExportRequest(BaseModel):
-    messages: list[dict]                    # 聊天记录
+    messages: list[dict]
 
 
-# ==================== 接口 ====================
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
 
 @app.get("/")
 def root():
@@ -55,7 +53,6 @@ def root():
 
 @app.get("/api/papers")
 def get_papers():
-    """获取已入库的论文列表"""
     try:
         papers = get_all_sources()
         return {"papers": papers}
@@ -63,28 +60,39 @@ def get_papers():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/papers/stats")
+def get_papers_stats():
+    """获取所有论文详细统计（文字块+图表块）"""
+    try:
+        sources = get_all_sources()
+        stats = [get_source_stats(s) for s in sources]
+        return {"stats": stats}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/ingest")
-async def upload_paper(file: UploadFile = File(...)):
-    """上传PDF并入库"""
+async def upload_paper(
+    file: UploadFile = File(...),
+    extract_images: bool = True
+):
+    """上传PDF入库，extract_images=True开启VLM图表解析"""
     if not file.filename.endswith(".pdf"):
         raise HTTPException(status_code=400, detail="只支持PDF文件")
 
     save_path = os.path.join(UPLOAD_DIR, file.filename)
-
     try:
-        # 保存文件
         content = await file.read()
         with open(save_path, "wb") as f:
             f.write(content)
 
-        # 入库
-        ingest_pdf(save_path)
+        ingest_pdf(save_path, extract_images=extract_images)
         papers = get_all_sources()
 
         return {
             "success": True,
             "filename": file.filename,
-            "message": f"✅ {file.filename} 入库成功",
+            "message": f"入库成功：{file.filename}（{'含图表解析' if extract_images else '仅文字'}）",
             "papers": papers
         }
     except Exception as e:
@@ -93,35 +101,28 @@ async def upload_paper(file: UploadFile = File(...)):
 
 @app.post("/api/analyze")
 async def analyze(request: AnalyzeRequest):
-    """
-    执行Agent分析，SSE流式返回
-    前端用EventSource接收
-    """
+    """SSE流式分析"""
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
-
     if not request.selected_papers:
         raise HTTPException(status_code=400, detail="请选择论文")
-
     if request.mode == "compare" and len(request.selected_papers) < 2:
         raise HTTPException(status_code=400, detail="对比模式需要至少2篇论文")
 
     async def event_stream():
-        """SSE生成器：实时推送Agent执行进度"""
         try:
-            # 推送开始信号
             yield _sse("start", {
-                "message": f"🔍 开始{'对比分析' if request.mode == 'compare' else '分析'}...",
+                "message": f"开始{'对比分析' if request.mode == 'compare' else '分析'}...",
                 "mode": request.mode,
-                "papers": request.selected_papers,
-                "turns": len(request.conversation_history) // 2
+                "papers": request.selected_papers
             })
 
-            # 推送各阶段进度
-            yield _sse("progress", {"step": "supervisor", "message": "Supervisor：分析问题，拆解任务..."})
+            yield _sse("progress", {
+                "step": "supervisor",
+                "message": "Supervisor：分析问题，拆解任务..."
+            })
             await asyncio.sleep(0)
 
-            # 在线程池里跑同步的Agent（不阻塞事件循环）
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(
                 None,
@@ -137,12 +138,10 @@ async def analyze(request: AnalyzeRequest):
             score = result.get("critic_score")
             retries = result.get("retry_count", 0)
 
-            # 推送完成
             yield _sse("done", {
                 "analysis": analysis,
                 "critic_score": round(score, 1) if score else None,
-                "retry_count": retries,
-                "message": "分析完成"
+                "retry_count": retries
             })
 
         except Exception as e:
@@ -160,10 +159,7 @@ async def analyze(request: AnalyzeRequest):
 
 @app.post("/api/analyze/simple")
 def analyze_simple(request: AnalyzeRequest):
-    """
-    非流式分析接口（备用）
-    等待分析完成后一次性返回
-    """
+    """非流式分析（备用）"""
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="问题不能为空")
 
@@ -186,7 +182,7 @@ def analyze_simple(request: AnalyzeRequest):
 
 @app.post("/api/export")
 def export_report(request: ExportRequest):
-    """导出对话为Markdown报告"""
+    """导出对话为Markdown"""
     if not request.messages:
         raise HTTPException(status_code=400, detail="没有可导出的内容")
 
@@ -204,8 +200,7 @@ def export_report(request: ExportRequest):
         return {
             "success": True,
             "filename": filename,
-            "path": path,
-            "message": f"✅ 已导出：{filename}"
+            "message": f"已导出：{filename}"
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -213,10 +208,9 @@ def export_report(request: ExportRequest):
 
 @app.delete("/api/papers/{filename}")
 def delete_paper(filename: str):
-    """从库中删除论文（可选功能）"""
+    """删除论文"""
     try:
         from tools import collection
-        # 删除ChromaDB中该论文的所有chunks
         results = collection.get(
             where={"source": {"$eq": filename}},
             include=["documents"]
@@ -224,7 +218,6 @@ def delete_paper(filename: str):
         if results["ids"]:
             collection.delete(ids=results["ids"])
 
-        # 删除文件
         file_path = os.path.join(UPLOAD_DIR, filename)
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -234,20 +227,6 @@ def delete_paper(filename: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# ==================== 工具函数 ====================
-
-def _sse(event: str, data: dict) -> str:
-    """格式化SSE消息"""
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-# ==================== 启动 ====================
-
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True
-    )
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

@@ -52,18 +52,14 @@ def rerank(query: str, documents: list) -> list:
         response.raise_for_status()
         results = response.json()["results"]
         ranked = sorted(results, key=lambda x: x["relevance_score"], reverse=True)
-        log("Rerank", f"完成，Top{TOP_K_RERANK}已筛出", time.time() - t0)
+        log("Rerank", f"完成 Top{TOP_K_RERANK}", time.time() - t0)
         return [r["document"]["text"] for r in ranked]
     except Exception as e:
-        log("Rerank", f"失败，使用原始顺序：{e}")
+        log("Rerank", f"失败，原始顺序：{e}")
         return documents[:TOP_K_RERANK]
 
 
 def _single_query(query: str, source_filter: list = None) -> tuple:
-    """
-    单次向量检索，返回(docs, metas)
-    内部函数，供并行调用
-    """
     try:
         t0 = time.time()
         query_embedding = get_embedding(query)
@@ -74,59 +70,42 @@ def _single_query(query: str, source_filter: list = None) -> tuple:
         elif source_filter and len(source_filter) > 1:
             where_filter = {"source": {"$in": source_filter}}
 
+        kwargs = dict(
+            query_embeddings=[query_embedding],
+            n_results=TOP_K_RETRIEVE,
+            include=["documents", "metadatas"]
+        )
         if where_filter:
-            results = collection.query(
-                query_embeddings=[query_embedding],
-                n_results=TOP_K_RETRIEVE,
-                where=where_filter,
-                include=["documents", "metadatas"]
-            )
-        else:
-            results = collection.query(
-                query_embeddings=[query_embedding],
-                n_results=TOP_K_RETRIEVE,
-                include=["documents", "metadatas"]
-            )
+            kwargs["where"] = where_filter
 
+        results = collection.query(**kwargs)
         docs = results["documents"][0]
         metas = results["metadatas"][0]
-        log("检索", f"'{query[:20]}...' → {len(docs)}条", time.time() - t0)
+        log("检索", f"'{query[:15]}' → {len(docs)}条", time.time() - t0)
         return docs, metas
     except Exception as e:
         log("检索", f"失败：{e}")
         return [], []
 
 
-def rag_search(query: str, source_filter: list = None) -> str:
-    """单个query的完整RAG检索：向量召回 → Rerank"""
-    docs, metas = _single_query(query, source_filter)
-
-    if not docs:
-        return "未找到相关内容"
-
-    reranked_docs = rerank(query, docs)
-
+def _format_context(docs: list, metas: list, reranked_docs: list) -> str:
     context_parts = []
     for doc in reranked_docs:
         idx = docs.index(doc) if doc in docs else 0
         meta = metas[idx] if idx < len(metas) else {}
         page = meta.get("page", "?")
         source = meta.get("source", "未知")
-        context_parts.append(f"[{source} · 第{page}页]\n{doc}")
-
+        doc_type = meta.get("type", "text")
+        type_label = "图表" if doc_type == "image" else "文字"
+        context_parts.append(f"[{source} · 第{page}页 · {type_label}]\n{doc}")
     return "\n\n---\n\n".join(context_parts)
 
 
 def rag_search_parallel(queries: list, source_filter: list = None) -> str:
-    """
-    多个query并行检索，合并去重后Rerank
-    比串行检索快2-3倍
-    """
     t0 = time.time()
     all_docs = []
     all_metas = []
 
-    # 并行执行所有query的embedding+检索
     with ThreadPoolExecutor(max_workers=min(len(queries), 4)) as executor:
         futures = {
             executor.submit(_single_query, q, source_filter): q
@@ -135,35 +114,20 @@ def rag_search_parallel(queries: list, source_filter: list = None) -> str:
         for future in as_completed(futures):
             docs, metas = future.result()
             for doc, meta in zip(docs, metas):
-                # 简单去重：相同内容不重复加入
                 if doc not in all_docs:
                     all_docs.append(doc)
                     all_metas.append(meta)
 
-    log("并行检索", f"{len(queries)}个query完成，去重后{len(all_docs)}条", time.time() - t0)
+    log("并行检索", f"{len(queries)}个query，去重后{len(all_docs)}条", time.time() - t0)
 
     if not all_docs:
         return "未找到相关内容"
 
-    # 用第一个query作为rerank的query（最接近用户原始意图）
     reranked_docs = rerank(queries[0], all_docs)
-
-    context_parts = []
-    for doc in reranked_docs:
-        idx = all_docs.index(doc) if doc in all_docs else 0
-        meta = all_metas[idx] if idx < len(all_metas) else {}
-        page = meta.get("page", "?")
-        source = meta.get("source", "未知")
-        context_parts.append(f"[{source} · 第{page}页]\n{doc}")
-
-    return "\n\n---\n\n".join(context_parts)
+    return _format_context(all_docs, all_metas, reranked_docs)
 
 
 def rag_search_multi_paper_parallel(queries: list, paper_names: list) -> dict:
-    """
-    对比模式：多篇论文并行检索
-    每篇论文用所有query并行检索，论文之间也并行
-    """
     t0 = time.time()
     results = {}
 
@@ -180,7 +144,7 @@ def rag_search_multi_paper_parallel(queries: list, paper_names: list) -> dict:
             paper, context = future.result()
             results[paper] = context
 
-    log("多论文并行检索", f"{len(paper_names)}篇论文检索完成", time.time() - t0)
+    log("多论文并行检索", f"{len(paper_names)}篇完成", time.time() - t0)
     return results
 
 
@@ -196,7 +160,7 @@ def llm_call(system_prompt: str, user_prompt: str) -> str:
         extra_body={"enable_thinking": False}
     )
     result = response.choices[0].message.content
-    log("LLM", f"调用完成，返回{len(result)}字", time.time() - t0)
+    log("LLM", f"返回{len(result)}字", time.time() - t0)
     return result
 
 
@@ -208,3 +172,21 @@ def get_all_sources() -> list:
         return sorted(list(set(m["source"] for m in results["metadatas"])))
     except:
         return []
+
+
+def get_source_stats(source: str) -> dict:
+    try:
+        results = collection.get(
+            where={"source": {"$eq": source}},
+            include=["metadatas"]
+        )
+        text_count = sum(1 for m in results["metadatas"] if m.get("type") == "text")
+        image_count = sum(1 for m in results["metadatas"] if m.get("type") == "image")
+        return {
+            "source": source,
+            "text_chunks": text_count,
+            "image_chunks": image_count,
+            "total": len(results["metadatas"])
+        }
+    except:
+        return {"source": source, "text_chunks": 0, "image_chunks": 0, "total": 0}
