@@ -284,7 +284,7 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
             input=input_data,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             encoding="utf-8",
             errors="replace"
         )
@@ -317,14 +317,32 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
 
 
 def web_search_via_mcp(query: str, max_results: int = 3) -> str:
+    """直接调用搜索，不走MCP子进程"""
     t0 = time.time()
-    result = call_mcp_tool(
-        "web_search",
-        {"query": query, "max_results": max_results}
-    )
-    log("MCP-搜索", f"'{query[:20]}' 完成", time.time() - t0)
-    return result
 
+    try:
+        from ddgs import DDGS
+        results = []
+        with DDGS(timeout=10, proxy=None) as ddgs:
+            search_results = list(ddgs.text(
+                query, max_results=max_results
+            ))
+        for i, r in enumerate(search_results, 1):
+            results.append(
+                f"[结果{i}] {r.get('title', '无标题')}\n"
+                f"来源：{r.get('href', '')}\n"
+                f"摘要：{r.get('body', '')[:300]}"
+            )
+        if results:
+            text = f"搜索：{query}\n\n" + "\n\n---\n\n".join(results)
+            log("搜索", f"成功，{len(results)}条结果", time.time() - t0)
+            return text
+        else:
+            log("搜索", "无结果", time.time() - t0)
+            return f"搜索'{query}'未找到结果"
+    except Exception as e:
+        log("搜索", f"失败：{e}", time.time() - t0)
+        return f"联网搜索暂时不可用，已基于知识库内容分析"
 
 def get_stats_via_mcp(paper_name: str = None) -> str:
     args = {"paper_name": paper_name} if paper_name else {}

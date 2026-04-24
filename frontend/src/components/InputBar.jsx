@@ -15,14 +15,24 @@ const EXAMPLES = {
   ]
 }
 
-export default function InputBar({ mode, onSend, onClear, onExport, loading, turnCount }) {
+export default function InputBar({
+  mode,
+  onSend,
+  onClear,
+  onExport,
+  loading,
+  turnCount,
+  enableWebSearch,
+  setEnableWebSearch
+}) {
   const [input, setInput] = useState('')
   const textareaRef = useRef(null)
 
   useEffect(() => {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
-      textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 120) + 'px'
+      textareaRef.current.style.height =
+        Math.min(textareaRef.current.scrollHeight, 120) + 'px'
     }
   }, [input])
 
@@ -61,16 +71,22 @@ export default function InputBar({ mode, onSend, onClear, onExport, loading, tur
       </div>
 
       {/* 输入区域 */}
-      <div className="px-4 pb-4">
+      <div className="px-4 pb-2">
         <div className={`flex items-end gap-3 bg-gray-50 border rounded-2xl px-4 py-3 transition-all ${
-          loading ? 'border-gray-200' : 'border-gray-200 focus-within:border-indigo-400 focus-within:bg-white focus-within:shadow-sm'
+          loading
+            ? 'border-gray-200'
+            : 'border-gray-200 focus-within:border-indigo-400 focus-within:bg-white focus-within:shadow-sm'
         }`}>
           <textarea
             ref={textareaRef}
             value={input}
             onChange={e => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={loading ? 'Agent 分析中，请稍候...' : 'Enter 发送，Shift+Enter 换行'}
+            placeholder={
+              loading
+                ? 'Agent 分析中，请稍候...'
+                : 'Enter 发送，Shift+Enter 换行，支持直接闲聊'
+            }
             disabled={loading}
             rows={1}
             className="flex-1 bg-transparent outline-none text-sm text-gray-800 placeholder-gray-400 resize-none leading-relaxed disabled:cursor-not-allowed"
@@ -80,7 +96,7 @@ export default function InputBar({ mode, onSend, onClear, onExport, loading, tur
           <div className="flex items-center gap-2 flex-shrink-0">
             {turnCount > 0 && (
               <span className="text-xs text-gray-400 hidden sm:block">
-                第 {turnCount} 轮
+                第{turnCount}轮
               </span>
             )}
             <button
@@ -88,7 +104,7 @@ export default function InputBar({ mode, onSend, onClear, onExport, loading, tur
               disabled={!input.trim() || loading}
               className={`w-8 h-8 rounded-xl flex items-center justify-center transition-all ${
                 input.trim() && !loading
-                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm hover:shadow'
+                  ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm'
                   : 'bg-gray-200 text-gray-400 cursor-not-allowed'
               }`}
             >
@@ -106,28 +122,52 @@ export default function InputBar({ mode, onSend, onClear, onExport, loading, tur
           </div>
         </div>
 
+        {/* 底部工具栏 */}
         <div className="flex items-center justify-between mt-2 px-1">
-          <div className="flex gap-4">
+          <div className="flex items-center gap-3">
+
+            {/* 联网搜索开关 */}
+            <button
+              onClick={() => setEnableWebSearch(!enableWebSearch)}
+              className={`flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full border transition-all ${
+                enableWebSearch
+                  ? 'bg-green-50 border-green-300 text-green-600'
+                  : 'bg-gray-50 border-gray-200 text-gray-400 hover:border-gray-300'
+              }`}
+            >
+              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                  d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"/>
+              </svg>
+              {enableWebSearch ? '联网搜索 开' : '联网搜索 关'}
+            </button>
+
+            <div className="w-px h-3 bg-gray-200" />
+
             <button
               onClick={onClear}
               className="text-xs text-gray-400 hover:text-gray-600 transition-colors flex items-center gap-1"
             >
               <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                  d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
               </svg>
               清空对话
             </button>
+
             <button
               onClick={onExport}
               className="text-xs text-gray-400 hover:text-gray-600 transition-colors flex items-center gap-1"
             >
               <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                  d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
               </svg>
               导出报告
             </button>
           </div>
-          <p className="text-xs text-gray-300">AI 可能出错，请核实重要信息</p>
+
+          <p className="text-xs text-gray-300">AI可能出错，请核实重要信息</p>
         </div>
       </div>
     </div>

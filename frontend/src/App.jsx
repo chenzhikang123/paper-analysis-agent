@@ -9,6 +9,7 @@ export default function App() {
   const [selectedSingle, setSelectedSingle] = useState('')
   const [selectedMulti, setSelectedMulti] = useState([])
   const [activeTab, setActiveTab] = useState('single')
+  const [enableWebSearch, setEnableWebSearch] = useState(false)
 
   const [singleMessages, setSingleMessages] = useState([])
   const [singleHistory, setSingleHistory] = useState([])
@@ -33,10 +34,6 @@ export default function App() {
   async function handleSend(query) {
     const mode = activeTab
 
-    if (mode === 'single' && !selectedSingle) {
-      alert('请先在左侧选择一篇论文')
-      return
-    }
     if (mode === 'compare' && selectedMulti.length < 2) {
       alert('请至少勾选两篇论文')
       return
@@ -52,11 +49,15 @@ export default function App() {
     }])
     setLoading(true)
 
+    // 过滤空字符串，没选论文时传空数组
+    const singlePapers = selectedSingle ? [selectedSingle] : []
+
     const payload = {
       query,
       mode,
-      selected_papers: mode === 'single' ? [selectedSingle] : selectedMulti,
-      conversation_history: history
+      selected_papers: mode === 'single' ? singlePapers : selectedMulti,
+      conversation_history: history,
+      enable_web_search: enableWebSearch
     }
 
     const abort = analyzeStream(
@@ -84,6 +85,7 @@ export default function App() {
 
         let footer = score ? `\n\n---\n*Critic评分：${score}/10*` : ''
         if (retries > 0) footer += `　·　*自我反思 ${retries} 次*`
+        if (enableWebSearch) footer += `　·　*🌐 已联网搜索*`
 
         setMessages(prev => {
           const updated = [...prev]
@@ -198,7 +200,9 @@ export default function App() {
               </div>
             ) : (
               <div className="text-xs text-gray-400">
-                {activeTab === 'single' ? '请选择一篇论文' : '请勾选至少两篇论文'}
+                {activeTab === 'single'
+                  ? '请选择一篇论文（或直接发消息聊天）'
+                  : '请勾选至少两篇论文'}
               </div>
             )}
             {turnCount > 0 && (
@@ -222,6 +226,8 @@ export default function App() {
           onExport={handleExport}
           loading={loading}
           turnCount={turnCount}
+          enableWebSearch={enableWebSearch}
+          setEnableWebSearch={setEnableWebSearch}
         />
       </div>
     </div>

@@ -12,6 +12,7 @@ VLM_MODEL = "Qwen/Qwen3-VL-32B-Instruct"
 EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
 EMBEDDING_DIM = 2560
 RERANKER_MODEL = "Qwen/Qwen3-Reranker-4B"
+CLASSIFY_MODEL = "Qwen/Qwen3-8B"      # 轻量分类模型，用于意图识别
 
 CHROMA_PATH = "./chroma_db"
 COLLECTION_NAME = "papers"
@@ -30,10 +31,8 @@ UPLOAD_DIR = "./uploads"
 OUTPUT_DIR = "./outputs"
 IMAGE_SAVE_DIR = "./images"
 
-# 并行VLM处理线程数
 VLM_PARALLEL_WORKERS = 6
 
-# 图片过滤参数
-IMAGE_MIN_BYTES = 8000      # 最小字节数
-IMAGE_MIN_AREA = 50000      # 最小像素面积（宽x高）
-IMAGE_MAX_RATIO = 8         # 最大宽高比（过滤细长分割线）
+IMAGE_MIN_BYTES = 8000
+IMAGE_MIN_AREA = 50000
+IMAGE_MAX_RATIO = 8

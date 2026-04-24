@@ -1,9 +1,9 @@
 """
 MCP Server：为Agent提供标准化工具接口
 工具列表：
-1. web_search      - DuckDuckGo联网搜索
-2. get_paper_stats - 获取已入库论文统计
-3. calculate       - 数学计算
+1. web_search       - DDGS联网搜索
+2. get_paper_stats  - 获取已入库论文统计
+3. calculate        - 数学计算
 4. get_current_time - 获取当前时间
 """
 
@@ -22,7 +22,7 @@ async def list_tools() -> list[types.Tool]:
     return [
         types.Tool(
             name="web_search",
-            description="用DuckDuckGo联网搜索最新学术信息、论文、技术资料。知识库没有相关内容或需要最新信息时使用。",
+            description="联网搜索最新学术信息、论文、技术资料。知识库没有相关内容或需要最新信息时使用。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -80,7 +80,9 @@ async def list_tools() -> list[types.Tool]:
 
 
 @app.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+async def call_tool(
+    name: str, arguments: dict
+) -> list[types.TextContent]:
     if name == "web_search":
         return await _web_search(
             query=arguments.get("query", ""),
@@ -99,48 +101,50 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         text = f"当前时间：{now.strftime('%Y年%m月%d日 %H:%M:%S')}"
         return [types.TextContent(type="text", text=text)]
     else:
-        return [types.TextContent(type="text", text=f"未知工具：{name}")]
+        return [types.TextContent(
+            type="text", text=f"未知工具：{name}"
+        )]
 
 
-async def _web_search(query: str, max_results: int = 3) -> list[types.TextContent]:
-    """联网搜索，优先DuckDuckGo，失败则返回提示"""
+async def _web_search(
+    query: str, max_results: int = 3
+) -> list[types.TextContent]:
+    """DDGS联网搜索"""
     try:
-        from duckduckgo_search import DDGS
+        from ddgs import DDGS
 
         results = []
-        with DDGS(timeout=15) as ddgs:
+        with DDGS(timeout=10) as ddgs:
             search_results = list(ddgs.text(
-                query,
-                max_results=max_results,
-                region="cn-zh"
+                query, max_results=max_results
             ))
 
         for i, r in enumerate(search_results, 1):
-            title = r.get('title', '无标题')
-            url = r.get('href', '')
-            body = r.get('body', '')[:300]
             results.append(
-                f"[结果{i}] {title}\n来源：{url}\n摘要：{body}"
+                f"[结果{i}] {r.get('title', '无标题')}\n"
+                f"来源：{r.get('href', '')}\n"
+                f"摘要：{r.get('body', '')[:300]}"
             )
 
         if not results:
             return [types.TextContent(
                 type="text",
-                text=f"搜索'{query}'未找到结果（网络可能受限）"
+                text=f"搜索'{query}'未找到结果"
             )]
 
         text = f"搜索：{query}\n\n" + "\n\n---\n\n".join(results)
         return [types.TextContent(type="text", text=text)]
 
     except Exception as e:
-        # DuckDuckGo失败，返回提示而不是崩溃
         return [types.TextContent(
             type="text",
-            text=f"联网搜索暂时不可用（{str(e)[:50]}），请基于知识库内容分析"
+            text=f"联网搜索暂时不可用（{str(e)[:80]}），已基于知识库内容分析"
         )]
 
 
-async def _get_paper_stats(paper_name: str = None) -> list[types.TextContent]:
+async def _get_paper_stats(
+    paper_name: str = None
+) -> list[types.TextContent]:
     """获取论文入库统计"""
     try:
         import chromadb
@@ -175,7 +179,8 @@ async def _get_paper_stats(paper_name: str = None) -> list[types.TextContent]:
             all_results = collection.get(include=["metadatas"])
             if not all_results["metadatas"]:
                 return [types.TextContent(
-                    type="text", text="当前知识库为空，暂无入库论文"
+                    type="text",
+                    text="当前知识库为空，暂无入库论文"
                 )]
 
             sources = list(set(
@@ -185,24 +190,31 @@ async def _get_paper_stats(paper_name: str = None) -> list[types.TextContent]:
             for source in sorted(sources):
                 tc = sum(
                     1 for m in all_results["metadatas"]
-                    if m.get("source") == source and m.get("type") == "text"
+                    if m.get("source") == source
+                    and m.get("type") == "text"
                 )
                 ic = sum(
                     1 for m in all_results["metadatas"]
-                    if m.get("source") == source and m.get("type") == "image"
+                    if m.get("source") == source
+                    and m.get("type") == "image"
                 )
-                lines.append(f"  - {source}：文字{tc}块，图表{ic}块")
+                lines.append(
+                    f"  - {source}：文字{tc}块，图表{ic}块"
+                )
             text = "\n".join(lines)
 
         return [types.TextContent(type="text", text=text)]
 
     except Exception as e:
         return [types.TextContent(
-            type="text", text=f"获取统计失败：{str(e)}"
+            type="text",
+            text=f"获取统计失败：{str(e)}"
         )]
 
 
-async def _calculate(expression: str) -> list[types.TextContent]:
+async def _calculate(
+    expression: str
+) -> list[types.TextContent]:
     """安全执行数学计算"""
     try:
         allowed = set('0123456789+-*/.() ')
@@ -221,9 +233,13 @@ async def _calculate(expression: str) -> list[types.TextContent]:
         return [types.TextContent(type="text", text=text)]
 
     except ZeroDivisionError:
-        return [types.TextContent(type="text", text="计算失败：除数不能为0")]
+        return [types.TextContent(
+            type="text", text="计算失败：除数不能为0"
+        )]
     except Exception as e:
-        return [types.TextContent(type="text", text=f"计算失败：{str(e)}")]
+        return [types.TextContent(
+            type="text", text=f"计算失败：{str(e)}"
+        )]
 
 
 async def main():

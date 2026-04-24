@@ -12,6 +12,42 @@ from config import *
 RECENT_TURNS = 5
 SUMMARY_THRESHOLD = 8
 
+CHITCHAT_KEYWORDS = [
+    "你好", "hello", "hi", "嗨", "早上好", "晚上好", "下午好",
+    "你是谁", "你叫什么", "介绍一下", "你能做什么", "你有什么功能",
+    "谢谢", "感谢", "再见", "拜拜", "bye", "好的", "明白",
+    "懂了", "哈哈", "哦", "嗯", "天气", "今天", "吃饭", "睡觉"
+]
+
+CHITCHAT_RESPONSE = """你好！我是**多智能体科研论文分析助手** 🤖
+
+我专门用于深度分析学术论文，可以帮你：
+
+- 📖 **解读论文创新点**：提炼核心贡献与技术亮点
+- 📊 **分析实验结果**：解读图表数据与对比结论
+- ⚖️ **多篇论文对比**：横向比较方法差异与性能
+- 💡 **发现不足与建议**：指出局限性并提出改进方向
+- 🔍 **图表内容理解**：我能看懂论文里的实验图表！
+
+**使用方式：**
+1. 在左侧上传你的PDF论文
+2. 选择论文后直接提问
+3. 支持多轮追问，我会记住对话历史
+4. 底部可开启联网搜索，补充最新学术资料
+
+请上传论文开始分析吧！😊"""
+
+
+def is_chitchat(query: str) -> bool:
+    """判断是否为闲聊/非论文问题"""
+    query_lower = query.lower().strip()
+    if len(query) <= 5:
+        return True
+    for kw in CHITCHAT_KEYWORDS:
+        if kw in query_lower:
+            return True
+    return False
+
 
 def parse_json_response(response: str) -> dict:
     response = response.strip()
@@ -95,9 +131,47 @@ def build_history_context(conversation_history: list) -> str:
 def supervisor_node(state: dict) -> dict:
     t0 = time.time()
     query = state["query"]
+
+    # 过滤空字符串，防止['']被当成有效论文
+    selected_papers = [
+        p for p in state.get("selected_papers", []) if p and p.strip()
+    ]
+    state["selected_papers"] = selected_papers
+
     history_ctx = build_history_context(
         state.get("conversation_history", [])
     )
+
+    # ===== 闲聊检测 =====
+    if not selected_papers and is_chitchat(query):
+        log("Supervisor", "检测到闲聊，直接回复引导")
+        state["task_info"] = {"task_type": "闲聊"}
+        state["search_queries"] = []
+        state["is_chitchat"] = True
+        state["analysis"] = CHITCHAT_RESPONSE
+        state["passed"] = True
+        state["critic_score"] = 10.0
+        state["retry_count"] = 0
+        return state
+
+    # ===== 没有选论文但问了论文相关问题 =====
+    if not selected_papers and not is_chitchat(query):
+        log("Supervisor", "未选论文，提示用户选择")
+        state["task_info"] = {"task_type": "引导"}
+        state["search_queries"] = []
+        state["is_chitchat"] = True
+        state["analysis"] = (
+            "请先在**左侧选择一篇论文**，然后再提问。\n\n"
+            "如果还没有上传论文，点击左侧「选择PDF上传入库」"
+            "按钮上传你的论文 📄"
+        )
+        state["passed"] = True
+        state["critic_score"] = 10.0
+        state["retry_count"] = 0
+        return state
+
+    # ===== 正常论文分析流程 =====
+    state["is_chitchat"] = False
     history_hint = (
         f"\n\n【对话历史】：\n{history_ctx}" if history_ctx else ""
     )
@@ -128,6 +202,11 @@ def supervisor_node(state: dict) -> dict:
 
     state["task_info"] = task_info
     state["search_queries"] = task_info.get("search_queries", [query])
+
+    # 确保search_queries不为空
+    if not state["search_queries"]:
+        state["search_queries"] = [query]
+
     turns = len(state.get("conversation_history", [])) // 2
     log(
         "Supervisor",
@@ -140,14 +219,23 @@ def supervisor_node(state: dict) -> dict:
 
 def retriever_node(state: dict) -> dict:
     t0 = time.time()
-    queries = state.get("search_queries", [state["query"]])
+
+    # 过滤空查询词，防止max_workers=0报错
+    queries = [
+        q for q in state.get("search_queries", []) if q and q.strip()
+    ]
+    if not queries:
+        queries = [state.get("query", "")]
+
     mode = state.get("mode", "single")
     selected_papers = state.get("selected_papers", [])
     task_type = state.get("task_info", {}).get("task_type", "其他")
+    enable_web_search = state.get("enable_web_search", False)
 
     log(
         "Retriever",
-        f"模式={mode} | 论文={selected_papers} | 查询词={queries}"
+        f"模式={mode} | 论文={selected_papers} | "
+        f"联网={enable_web_search} | 查询词={queries}"
     )
 
     # ===== RAG向量检索 =====
@@ -174,28 +262,23 @@ def retriever_node(state: dict) -> dict:
         state["compare_contexts"] = None
         state["compare_images"] = None
 
-    # ===== MCP联网补充 =====
-    current_context = state.get("context", "") or ""
-    context_too_short = (
-        len(current_context) < 200 and
-        "未找到" not in current_context
-    )
-    needs_latest_info = task_type in ["方法对比", "实验结果"]
-
-    if context_too_short or needs_latest_info:
+    # ===== MCP联网补充（用户手动开启才执行）=====
+    if enable_web_search:
         try:
-            log("MCP", "启动联网补充搜索...")
+            log("MCP", "用户开启联网搜索，调用搜索引擎...")
             web_result = web_search_via_mcp(queries[0])
-            if (web_result and
-                    "失败" not in web_result and
-                    "无返回" not in web_result):
-                supplement = f"\n\n【MCP联网补充】\n{web_result}"
+            if web_result and len(web_result) > 20:
+                supplement = f"\n\n【联网补充信息】\n{web_result}"
                 if state.get("context") is not None:
                     state["context"] = (
-                        state["context"] + supplement
-                        if state["context"] else supplement
+                        (state["context"] or "") + supplement
                     )
+                elif state.get("compare_contexts"):
+                    for paper in state["compare_contexts"]:
+                        state["compare_contexts"][paper] += supplement
                 log("MCP", "联网补充完成")
+            else:
+                log("MCP", "联网搜索无有效结果，跳过")
         except Exception as e:
             log("MCP", f"联网搜索失败（不影响主流程）：{e}")
 
@@ -210,24 +293,31 @@ def analyst_node(state: dict) -> dict:
     mode = state.get("mode", "single")
     task_info = state.get("task_info", {})
     retry_feedback = state.get("retry_feedback", "")
+    enable_web_search = state.get("enable_web_search", False)
     history_ctx = build_history_context(
         state.get("conversation_history", [])
     )
 
     feedback_text = (
-        f"\n\n【上次改进意见】：{retry_feedback}" if retry_feedback else ""
+        f"\n\n【上次改进意见】：{retry_feedback}"
+        if retry_feedback else ""
     )
     history_text = (
-        f"\n\n【对话历史】：\n{history_ctx}" if history_ctx else ""
+        f"\n\n【对话历史】：\n{history_ctx}"
+        if history_ctx else ""
     )
     is_followup = bool(history_ctx)
+    web_hint = (
+        "（已补充联网搜索结果，请结合知识库和网络信息综合分析）"
+        if enable_web_search else ""
+    )
 
     if mode == "single":
         context = state.get("context", "")
         selected_papers = state.get("selected_papers", [])
         paper_name = selected_papers[0] if selected_papers else "未知论文"
 
-        system_prompt = f"""你是专业的AI论文深度分析专家。
+        system_prompt = f"""你是专业的AI论文深度分析专家。{web_hint}
 {"重要：这是追问，请基于对话历史继续深入，不要重复已经说过的内容。" if is_followup else ""}
 
 报告格式：
@@ -266,7 +356,7 @@ def analyst_node(state: dict) -> dict:
                 f"\n\n{'='*40}\n论文：{paper}\n{'='*40}\n{ctx}"
             )
 
-        system_prompt = f"""你是专业的AI论文对比分析专家。
+        system_prompt = f"""你是专业的AI论文对比分析专家。{web_hint}
 {"重要：这是追问，请基于对话历史继续深入。" if is_followup else ""}
 
 报告格式：
